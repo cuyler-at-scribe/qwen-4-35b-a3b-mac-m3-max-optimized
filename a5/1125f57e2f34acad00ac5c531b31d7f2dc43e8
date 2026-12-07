@@ -1,0 +1,122 @@
+src/exl3/policy.zig
+  s_ce836c24c6e57d::t_fe9024654e0b99 229-230
+  s_ce836c24c6e57d::t_625a5d052c73af 581-586
+  s_ce836c24c6e57d::t_96184d2c6ad179 633-634
+  s_ce836c24c6e57d::t_df1ce99fa9cb27 654-655
+  s_ce836c24c6e57d::t_7aca27aed8113b 919-920
+src/qwen4/arch.zig
+  s_ce836c24c6e57d::t_34cab2eb2b4b9a 81
+  s_ce836c24c6e57d::t_6ca4d7aad23c56 279
+src/qwen4/qwen4_qsa_attn.zig
+  s_ce836c24c6e57d::t_e7d369cafcbca4 113-116
+  s_ce836c24c6e57d::t_34a2bc87877d5b 158
+  s_ce836c24c6e57d::t_263dc7dc8325da 135
+scripts/qwen4/install.sh
+  s_ce836c24c6e57d::t_ce8e6e34d9b4b4 74
+  s_ce836c24c6e57d::t_e6c4b306055eee 1-73,75-362,370-630
+  s_ce836c24c6e57d::t_753c902464bc6a 363-369
+README.md
+  s_ce836c24c6e57d::t_a17bce7c1b2fa6 7-8
+src/sampler_draw.zig
+  s_ce836c24c6e57d::t_83480f3b397c7b 1844-1981
+  s_ce836c24c6e57d::t_38b17f98b39c92 325-556,558-560,567-578,584-768,772-793
+src/cooler_warm.zig
+  s_ce836c24c6e57d::t_f323177753153a 332,334,340
+  s_ce836c24c6e57d::t_53a1c43687c4eb 455
+src/moe_shared_fold.zig
+  s_ce836c24c6e57d::t_da786e2276431d 32-33
+src/sampler.zig
+  s_ce836c24c6e57d::t_1e83291537b29d 546-574,580-586,592,597,617-618,621-622,624
+  s_ce836c24c6e57d::t_898ef522394b07 836,841,846,894
+  s_ce836c24c6e57d::t_d58d792d5d4391 1123-1126,1135
+src/tensor/metallib_exl3_dense.zig
+  s_ce836c24c6e57d::t_5f6bdb8dfe919b 362-423
+src/trunk.zig
+  s_ce836c24c6e57d::t_727cb070317bdf 1111-1122
+src/mtp.zig
+  s_ce836c24c6e57d::t_6b3599b1d66ee4 499-519
+src/exl3/rate_groups.zig
+  s_ce836c24c6e57d::t_16003d849c71fd 1795
+  s_ce836c24c6e57d::t_38b8243d93f38f 2029
+  s_ce836c24c6e57d::t_f3a41d67c2f6e1 1850-1851,1864-1865
+  s_ce836c24c6e57d::t_040777036cbc1b 1885
+  s_ce836c24c6e57d::t_1b3db6858b4ed4 1973-1976,1981
+  s_ce836c24c6e57d::t_666d48e8d0f357 107-168
+src/kv_disk_restore.zig
+  s_ce836c24c6e57d::t_a3d53a6793753a 1291-1311
+  s_ce836c24c6e57d::t_8ca987a4a4379f 1335-1467
+src/exl3/project_rows.zig
+  s_ce836c24c6e57d::t_02697090355768 255
+  s_ce836c24c6e57d::t_b763a425943588 209-254,256-270,272-274,276-285,287-298
+  s_ce836c24c6e57d::t_869b9ec600ba2d 2132
+  s_ce836c24c6e57d::t_80ce187e99eb90 271,275,286
+src/tensor/metallib_exl3_rg.zig
+  s_ce836c24c6e57d::t_d6258fc8fe8854 941-946,957-960,962,965,988-993,1012,1026
+  s_ce836c24c6e57d::t_8da8f7db63b288 598,604
+src/kv_disk_fs.zig
+  s_ce836c24c6e57d::t_c1d3cd5ec451f6 307-316
+scripts/qwen4/verify.sh
+  s_ce836c24c6e57d::t_4d81da1838a02b 1-116
+src/bills_ledger.zig
+  s_ce836c24c6e57d::t_17297c948aaad3 230-231,238,240
+src/exl3/trunk_gemm.zig
+  s_ce836c24c6e57d::t_5d7fdccc3bc785 96
+  s_ce836c24c6e57d::t_545e9ad5b394e2 118-119,122,133-134,139-140,143
+src/qwen4/qwen4_qsa_gather.zig
+  s_ce836c24c6e57d::t_e21a6586f31988 87-88,91-92
+TEAM_SETUP.md
+  s_ce836c24c6e57d::t_4f0ca8c72e2135 1-2,6-34,36-148
+  s_ce836c24c6e57d::t_dd46706b25073f 3-5
+  s_ce836c24c6e57d::t_f32d79fe0cb233 35
+src/mtp_round.zig
+  s_ce836c24c6e57d::t_718bbf6cf01e93 312-317,320-321
+  s_ce836c24c6e57d::t_01e26807a68ca3 395-401
+  s_ce836c24c6e57d::t_3e191fbb2897cd 413-420
+src/arch/config.zig
+  s_ce836c24c6e57d::t_e19a7cbb053150 68-71
+  s_ce836c24c6e57d::t_85a2b93b318689 219-223
+src/tensor/metallib_shared.zig
+  s_ce836c24c6e57d::t_90d26cb2de6713 686,708-763
+src/tensor/metallib_exl3.zig
+  s_ce836c24c6e57d::t_d3ad86dea7d427 677,680
+  s_ce836c24c6e57d::t_159e430739171c 832-835
+  s_ce836c24c6e57d::t_e8f91b55a5821d 621-625
+src/prefix_vfs_tensors.zig
+  s_ce836c24c6e57d::t_3ad41104633777 667-811,816-821,823-833,848-865,868-871,873-877
+  s_ce836c24c6e57d::t_333b2b564930ad 934-972
+  s_ce836c24c6e57d::t_a439729b87c2e8 866-867,872
+  s_ce836c24c6e57d::t_c010f19c9e59de 812,822
+  s_ce836c24c6e57d::t_5c659cbead1480 813-815,834-847
+  s_ce836c24c6e57d::t_fe42752eac988b 504-522
+.gitignore
+  s_ce836c24c6e57d::t_1e135815d7f7a4 6-7
+src/layer_weights.zig
+  s_ce836c24c6e57d::t_a15592e6f4b256 344-346
+  s_ce836c24c6e57d::t_d533d9134860d4 202-204
+src/qwen4/qwen4_cost_profile.zig
+  s_ce836c24c6e57d::t_51948f267399b1 453-455,459
+src/prefix_vfs.zig
+  s_ce836c24c6e57d::t_0238be0c021cd3 2010-2012
+  s_ce836c24c6e57d::t_38f5c4776f8011 749-780
+  s_ce836c24c6e57d::t_0cc6cacf21266f 868-920
+  s_ce836c24c6e57d::t_b3b2e0a353922f 2019-2020
+  s_ce836c24c6e57d::t_9f91c75a3c85c5 2009,2013-2018,2021-2042,2055-2060,2064
+src/qwen4/qwen4_load.zig
+  s_ce836c24c6e57d::t_2e5a6762147590 288
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a51125f57e2f34acad00ac5c531b31d7f2dc43e8",
+  "prompts": {},
+  "sessions": {
+    "s_ce836c24c6e57d": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "bb2508af-0815-41f1-865e-2a7b9f056b87",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "Cuyler Stuwe <cuyler@scribehow.com>"
+    }
+  }
+}
