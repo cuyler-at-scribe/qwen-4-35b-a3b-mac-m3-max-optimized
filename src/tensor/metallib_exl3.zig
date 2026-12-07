@@ -618,6 +618,11 @@ fn resolveFoldGatedOrRg(
         with_logit = true;
         rest = rest[0 .. rest.len - "_logit".len];
     }
+    var routed_group: u32 = 0;
+    if (mixed and std.mem.endsWith(u8, rest, "_g2")) {
+        routed_group = 2;
+        rest = rest[0 .. rest.len - 3];
+    }
     var clamp_limit: i32 = 0;
     if (mixed) {
         if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| {
@@ -669,9 +674,10 @@ fn resolveFoldGatedOrRg(
         if (s_chunk <= 0 or @rem(s_chunk, 32) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
         if (!common.admittedSingleRate(b_meta.cb, b_n)) return false;
         if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(b_n))) return false;
-        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}_{s}", .{
+        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}{s}_{s}", .{
             prefix,
             @tagName(kind),
+            if (routed_group == 2) "_g2" else "",
             if (with_logit) "_logit" else "",
             if (tr_simd) "_tr_simd" else "_tr",
             if (a_meta.cb == .pair1) "ap1" else "asc",
@@ -823,6 +829,10 @@ fn resolveSingleRate(
             break :blk if (rows <= 8) 8 else 16;
         } else blk: {
             const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
+            if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_rescore")) {
+                if (rows != 1 or tgrp != 4) return false;
+                break :blk 1;
+            }
             if (rows < 1 or rows > 8) return false;
             if (tgrp == 1) {
                 if (rows != 1) return false;

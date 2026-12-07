@@ -29,6 +29,8 @@ pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const trunk_mod.MoeMlpWeights, ind
     const gate: ?Arr = if (own_logit) null else router_logit;
     const result = if (mw.exl3_ragged) |*rb|
         (if (geo) |g| try api.rate_groups.moeGatedSharedFoldedGeo(s, x, rb, inds, scores, dec, shared, gate, g) else try api.rate_groups.moeGatedSharedFolded(s, x, rb, inds, scores, dec, shared, gate))
+    else if (mw.fold_ragged) |*rb|
+        (if (geo) |g| try api.rate_groups.moeGatedSharedFoldedGeo(s, x, rb, inds, scores, dec, shared, gate, g) else try api.rate_groups.moeGatedSharedFolded(s, x, rb, inds, scores, dec, shared, gate))
     else blk: {
         const bank = mw.routedBank();
         const g = geo orelse break :blk try api.fold_gated.moeGatedSharedFolded(s, x, bank, inds, scores, dec, shared, gate);

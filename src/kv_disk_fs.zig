@@ -304,6 +304,16 @@ pub const Fs = struct {
         return r.add(self.rel(path) orelse return error.MlxError, aa, into);
     }
 
+    pub fn inspectHeader(self: *const Fs, path: []const u8, aa: Allocator) ![]const vt.HeaderEntryInfo {
+        const p = self.rel(path) orelse return error.DiskCacheCorruptChunk;
+        return vt.inspectHeader(self.vfs, p, aa);
+    }
+
+    pub fn addStrided(self: *const Fs, r: *vt.Reader, path: []const u8, ctx: anytype, comptime resolve_fn: fn (@TypeOf(ctx), []const u8) ?vt.StridedTarget) !usize {
+        const p = self.rel(path) orelse return error.DiskCacheCorruptChunk;
+        return r.addStrided(p, ctx, resolve_fn);
+    }
+
     /// Writes a tensor file in place on the calling thread. Returns its size. `maps` is empty or parallel to `tensors`.
     pub fn saveTensorsNow(self: *const Fs, path: []const u8, tensors: []const vt.Tensor, meta: []const vt.MetaPair, maps: []const ?vt.RowMap, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
         const r = self.rel(path) orelse return error.BadPathName;

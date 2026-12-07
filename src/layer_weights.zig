@@ -199,6 +199,9 @@ pub const MoeMlpWeights = struct {
     shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
     /// A one-bank EXL3 layer's routed launch shape, read at load for the shared-expert fold.
     routed_shape: ?sushi_exl3.fold_gated.BankShape = null,
+    /// Zero-copy 1-group `Ragged` view over a resident uniform EXL3 bank so the shared-expert fold
+    /// takes `.split_down_prep` (S=1) and `.both_prep` (S>=2) instead of redundant 64x fused down-mid.
+    fold_ragged: ?sushi_exl3.Ragged = null,
     /// The routed gate, up and down banks' (bits, group size, mode), solved at load from the arrays above. Null for a
     /// bank built by hand or a streamed slab's copy, which solve per call.
     switch_qp: ?[3]QuantParams = null,
@@ -338,6 +341,9 @@ pub fn bindSharedGeometry(mw: *MoeMlpWeights, config: *const ModelConfig, s: mlx
     const sh = mw.foldShared(sigmoid, config.trunk_quant, mw.shared_expert_gate.scales().ctx != null, false) orelse return;
     for (&mw.shared_geo, 1..) |*slot, rows| slot.* = sushi_exl3.riders_gated.geometry(sh, @intCast(config.hidden_size), @intCast(rows));
     mw.routed_shape = routedShapeOf(mw, config);
+    if (mw.exl3_ragged == null and mw.fold_ragged == null and mw.routed_shape != null) {
+        mw.fold_ragged = sushi_exl3.Ragged.initSingleBank(s, mw.routedBank()) catch null;
+    }
 }
 
 /// A one-bank EXL3 layer's routed launch shape; null for a ragged layer and for a streamed one, whose bank is empty.

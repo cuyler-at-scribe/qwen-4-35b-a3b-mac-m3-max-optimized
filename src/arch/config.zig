@@ -65,6 +65,10 @@ pub const Facts = struct {
     static_chunk_max: u32 = 0,
     /// The chunk a static-bill load fixes at most when no bound names its max; 0: `static_chunk_max`.
     static_chunk_default: u32 = 0,
+    /// Under omitted `--ctx-size` (`auto`) on a wide-window pack, caps the context target used to
+    /// size the prefill chunk so a 1M auto window does not starve `chunk = 2048`/`4096` when
+    /// hundreds of thousands of context tokens still fit beside the wider arena; 0 = uncapped.
+    auto_chunk_ctx_cap: u32 = 0,
     /// The MLX buffer pool its streamed decode holds, billed in the SSD-budget ledger.
     expert_pool_bytes: u64 = 0,
     /// Its routed experts always stream.
@@ -210,6 +214,11 @@ pub fn interleaveChunk(config: *const model.ModelConfig) u32 {
 pub fn staticChunkDefault(config: *const model.ModelConfig) u32 {
     const f = facts(config) orelse return 0;
     return if (f.static_chunk_default != 0) f.static_chunk_default else f.static_chunk_max;
+}
+
+/// Auto-context chunk-sizing cap (`Facts.auto_chunk_ctx_cap`); 0 = uncapped.
+pub fn autoChunkCtxCap(config: *const model.ModelConfig) u32 {
+    return if (facts(config)) |f| f.auto_chunk_ctx_cap else 0;
 }
 
 /// The model types whose loads are on the static bill, for the refusal of their flags elsewhere.

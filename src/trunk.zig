@@ -1108,7 +1108,18 @@ fn scanAffinePrefillProfile(
             }
             self.allocator.free(entries);
         }
-        if (self.moe_layers) |ml| self.allocator.free(ml);
+        if (self.moe_layers) |ml| {
+            for (ml) |*layer| {
+                switch (layer.mlp) {
+                    .moe => |*mw| if (mw.fold_ragged) |*rb| {
+                        rb.deinit();
+                        mw.fold_ragged = null;
+                    },
+                    .dense => {},
+                }
+            }
+            self.allocator.free(ml);
+        }
         if (self.expert_stream) |engine| {
             engine.deinit();
             self.allocator.destroy(engine);

@@ -84,9 +84,12 @@ pub fn qsaGatherMinKv() c_int {
 
 pub const QSA_GATHER_MIN_KV_NAX: c_int = 2052;
 
+pub const QSA_GATHER_MIN_KV_TILED: c_int = 4096;
+
 pub fn qsaPrefillGatherMinKvFrom(seq_len: c_int, nax_serves: bool, override: ?c_int) c_int {
     if (override) |v| return v;
-    return if (seq_len >= FUSED256_MIN_Q_LEN and nax_serves) QSA_GATHER_MIN_KV_NAX else QSA_GATHER_MIN_KV_DEFAULT;
+    if (seq_len >= FUSED256_MIN_Q_LEN and nax_serves) return QSA_GATHER_MIN_KV_NAX;
+    return if (seq_len >= 4) QSA_GATHER_MIN_KV_TILED else QSA_GATHER_MIN_KV_DEFAULT;
 }
 
 /// Key tile of the gather kernel.

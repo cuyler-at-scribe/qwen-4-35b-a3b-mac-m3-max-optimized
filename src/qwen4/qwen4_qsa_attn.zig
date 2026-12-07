@@ -110,6 +110,10 @@ pub fn qsaAttnNSplit() c_int {
         while (f < forced and f < QSA_ATTN_MAX_NSPLIT) f *= 2;
         return f;
     }
+    // On 30+ core non-NAX Apple Silicon (e.g. 30c M3 Max), nsplit=16 spawns only 32 TGs at S=1
+    // (2-wave tail cliff) and 64 TGs at S=2; nsplit=32 stays 100% width-invariant for MTP==serial
+    // while giving 64 TGs at S=1 and 128 TGs at S=2.
+    if (!@import("sushi_device").current().has(.matrix_g17) and status.getGpuCoreCount() >= 30) return 32;
     return QSA_ATTN_NSPLIT_DEFAULT;
 }
 
@@ -128,7 +132,7 @@ pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
         return f;
     }
     const cores = status.getGpuCoreCount();
-    if (cores < 32) return QSA_ATTN_NSPLIT_DEFAULT;
+    if (cores < 30) return QSA_ATTN_NSPLIT_DEFAULT;
     if (seq_len > QSA_ATTN_TARGET_TGS_CAP or h_kv > QSA_ATTN_TARGET_TGS_CAP) return QSA_ATTN_NSPLIT_DEFAULT;
     var nsplit: c_int = QSA_ATTN_NSPLIT_DEFAULT;
     const rows: u64 = @intCast(@max(seq_len, 1));
@@ -151,7 +155,7 @@ pub fn qsaAttnSimdgroups(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int)
         16
     else if (tgs <= 96)
         8
-    else if (tgs <= 192)
+    else if (tgs <= 384)
         4
     else
         nsg;

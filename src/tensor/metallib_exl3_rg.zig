@@ -595,13 +595,13 @@ fn hdrFoldTrellisSimd(comptime mixed: bool, comptime is_down: bool, comptime wit
     }.f;
 }
 
-fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
+fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool, comptime routed_group: u32) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     const is_down = (kind == .down or kind == .down_prepared);
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_body: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, a_pair1)
+                try buildMixedRateBody(a, kind, routed_group, a_pair1)
             else blk: {
                 const raw = try common.fcCleanSource(a, if (is_down) src_fused.DOWN_FUSED_SOURCE else src_fused.PAIR_GEMV_SOURCE);
                 break :blk try common.fcSingleRateNhw(a, raw);
@@ -938,6 +938,12 @@ const fz_simd_specs_base = blk: {
         foldTrellisSimdSpec(true, .down, false, true),
         foldTrellisSimdSpec(true, .down_prepared, false, false),
         foldTrellisSimdSpec(true, .down_prepared, false, true),
+        foldTrellisSimdSpecG(true, .pair_prepared, false, false, 2),
+        foldTrellisSimdSpecG(true, .pair_prepared, false, true, 2),
+        foldTrellisSimdSpecG(true, .pair_prepared, true, false, 2),
+        foldTrellisSimdSpecG(true, .pair_prepared, true, true, 2),
+        foldTrellisSimdSpecG(true, .down_prepared, false, false, 2),
+        foldTrellisSimdSpecG(true, .down_prepared, false, true, 2),
         foldTrellisSimdSpec(false, .pair, false, false),
         foldTrellisSimdSpec(false, .pair, false, true),
         foldTrellisSimdSpec(false, .pair, true, false),
@@ -948,9 +954,15 @@ const fz_simd_specs_base = blk: {
 };
 
 fn foldTrellisSimdSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
+    return foldTrellisSimdSpecG(mixed, kind, with_logit, a_pair1, 0);
+}
+
+fn foldTrellisSimdSpecG(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool, comptime routed_group: u32) KernelSpec {
     const is_down = (kind == .down or kind == .down_prepared);
+    const g_s = if (routed_group == 0) "" else std.fmt.comptimePrint("_g{d}", .{routed_group});
     const nm = (if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_") ++
         @tagName(kind) ++
+        g_s ++
         (if (with_logit) "_logit" else "") ++
         "_tr_simd" ++
         (if (a_pair1) "_ap1" else "_asc");
@@ -973,7 +985,12 @@ fn foldTrellisSimdSpec(comptime mixed: bool, comptime kind: common.RgKind, compt
     const b_ins_logit = [_]InputSlot{ common.inSlot("s_lw", common.fix(.uint32)), common.inSlot("s_ls", common.fix(.bfloat16)), common.inSlot("s_lb", common.fix(.bfloat16)) };
     const b_ins_dn = [_]InputSlot{ common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_suh", common.fix(.float16)), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("s_g1", common.fix(.float32)), common.inSlot("s_g1svh", common.fix(.float16)), common.inSlot("s_sigmoid", common.fix(.bfloat16)) };
 
-    const a_p = if (is_down)
+    const a_p = if (routed_group != 0)
+        (if (is_down)
+            &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(routed_group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcInt("NSLOTS") }
+        else
+            &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(routed_group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcInt("NSLOTS") })
+    else if (is_down)
         (if (mixed) &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") } else &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("NSPLIT"), common.fcInt("NHW"), common.fcInt("FUNNEL") })
     else
         (if (mixed) &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") } else &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("NSPLIT"), common.fcInt("NHW"), common.fcInt("TOPK"), common.fcInt("FUNNEL") });
@@ -992,7 +1009,7 @@ fn foldTrellisSimdSpec(comptime mixed: bool, comptime kind: common.RgKind, compt
         .name = nm,
         .nax = false,
         .header_fn = hdrFoldTrellisSimd(mixed, is_down, with_logit, a_pair1),
-        .source_fn = srcFoldTrellisSimd(mixed, kind, with_logit, a_pair1),
+        .source_fn = srcFoldTrellisSimd(mixed, kind, with_logit, a_pair1, routed_group),
         .inputs = if (is_down)
             a_ins ++ &b_ins_dn
         else if (with_logit)
@@ -1006,7 +1023,7 @@ fn foldTrellisSimdSpec(comptime mixed: bool, comptime kind: common.RgKind, compt
         else
             &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_y", common.fix(.float32)) },
         .params = a_p ++ &b_base ++ b_extra ++ &fz_grid_params,
-        .fc_filter = if (is_down) common.capDownPrepared else common.capPairPrepared,
+        .fc_filter = if (routed_group != 0) null else if (is_down) common.capDownPrepared else common.capPairPrepared,
     };
 }
 

@@ -4,6 +4,8 @@
 
 A local AI server for low-bit, very high quality Sushi quants, using custom Sushi Trellis Quant (STQ) or EXL3-Affine hybrid converter. It generates on **Sushi Cooler** (its native Metal engine; legacy MLX stays only in `1.x` and is cut in Sushi `2.0`). It is a detached fork of [ddalcu's mlx-serve](https://github.com/ddalcu/mlx-serve). Sushi runs stand-alone and also as a guest engine inside mlx-serve; Apple Silicon M1+ and macOS 26.2 or later are required.
 
+> **Teammate quickstart (`Qwen4-35B-A3B` + Codex / Claude Code / Pi):** See **[TEAM_SETUP.md](TEAM_SETUP.md)** (designed to be handed directly to your existing coding agent, or run `./scripts/qwen4/install.sh`).
+
 ## Model support list
 
 Usage see [recommended launch commands and coding agent usage](docs/usage.md).

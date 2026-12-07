@@ -746,7 +746,38 @@ pub const Vfs = struct {
         const addrs = try a.alloc(Addr, payload.segments.len);
         errdefer a.free(addrs);
         self.passGate(.hash);
-        for (payload.segments, addrs) |sg, *ad| ad.* = addrOf(sg.bytes);
+        if (payload.segments.len >= 32) {
+            var total_bytes: usize = 0;
+            for (payload.segments) |sg| total_bytes += sg.bytes.len;
+            if (total_bytes >= 1024 * 1024) {
+                const n_workers: usize = @min(@as(usize, 4), payload.segments.len / 8);
+                const Ctx = struct {
+                    segs: []const Segment,
+                    out: []Addr,
+                    next: std.atomic.Value(usize),
+                    fn run(ctx: *@This()) void {
+                        while (true) {
+                            const i = ctx.next.fetchAdd(1, .monotonic);
+                            if (i >= ctx.segs.len) break;
+                            ctx.out[i] = addrOf(ctx.segs[i].bytes);
+                        }
+                    }
+                };
+                var ctx = Ctx{ .segs = payload.segments, .out = addrs, .next = std.atomic.Value(usize).init(0) };
+                var threads: [3]?std.Thread = .{ null, null, null };
+                var spawned: usize = 0;
+                for (0..n_workers - 1) |ti| {
+                    threads[ti] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+                    spawned += 1;
+                }
+                ctx.run();
+                for (threads[0..spawned]) |mt| if (mt) |t| t.join();
+            } else {
+                for (payload.segments, addrs) |sg, *ad| ad.* = addrOf(sg.bytes);
+            }
+        } else {
+            for (payload.segments, addrs) |sg, *ad| ad.* = addrOf(sg.bytes);
+        }
         self.lock();
         defer self.unlock();
         if (self.isBroken()) return error.VfsBroken;
@@ -834,24 +865,59 @@ pub const Vfs = struct {
 
         var failed: ?anyerror = null;
         var use: ?PackUse = null;
-        for (fill.slots, fill.payload.segments) |slot, sg| switch (slot) {
-            .at => |at| {
-                self.passGate(.pack_write);
-                if (use == null or use.?.id != at.pack) {
-                    if (use) |u| self.releasePack(u);
-                    use = null;
-                    use = self.usePack(at.pack) catch |e| {
-                        failed = e;
-                        break;
-                    };
-                }
-                use.?.file.writePositionalAll(self.io, sg.bytes, at.off) catch |e| {
-                    failed = e;
-                    break;
-                };
-            },
-            else => {},
-        };
+        var iov: [max_run_iovecs]std.posix.iovec_const = undefined;
+        var idx: usize = 0;
+        while (idx < fill.slots.len) {
+            switch (fill.slots[idx]) {
+                .at => |at0| {
+                    self.passGate(.pack_write);
+                    if (use == null or use.?.id != at0.pack) {
+                        if (use) |u| self.releasePack(u);
+                        use = null;
+                        use = self.usePack(at0.pack) catch |e| {
+                            failed = e;
+                            break;
+                        };
+                    }
+                    // Coalesce contiguous `.at` slots in the same pack into a single `pwritev` call.
+                    var n_iov: usize = 0;
+                    var batch_bytes: usize = 0;
+                    var cur_off: u64 = at0.off;
+                    var j = idx;
+                    while (j < fill.slots.len and n_iov < iov.len) : (j += 1) {
+                        const seg_bytes = fill.payload.segments[j].bytes;
+                        switch (fill.slots[j]) {
+                            .at => |atj| {
+                                if (atj.pack != at0.pack or atj.off != cur_off) break;
+                                if (n_iov > 0 and seg_bytes.len > max_run_call_bytes - batch_bytes) break;
+                                if (seg_bytes.len > 0) {
+                                    iov[n_iov] = .{ .base = seg_bytes.ptr, .len = seg_bytes.len };
+                                    n_iov += 1;
+                                    batch_bytes += seg_bytes.len;
+                                    cur_off += seg_bytes.len;
+                                }
+                            },
+                            else => break,
+                        }
+                    }
+                    idx = j;
+                    if (n_iov == 1) {
+                        use.?.file.writePositionalAll(self.io, iov[0].base[0..iov[0].len], at0.off) catch |e| {
+                            failed = e;
+                            break;
+                        };
+                    } else if (n_iov > 1) {
+                        writeIovPositionalAll(use.?.file.handle, iov[0..n_iov], at0.off) catch |e| {
+                            failed = e;
+                            break;
+                        };
+                    }
+                },
+                else => {
+                    idx += 1;
+                },
+            }
+        }
         if (use) |u| self.releasePack(u);
         const exts = a.alloc(Ext, fill.slots.len) catch |e| {
             failed = failed orelse e;
@@ -1940,6 +2006,40 @@ pub const Vfs = struct {
         return s;
     }
 
+    fn packUseNoCache() bool {
+        // Keep macOS file cache active for VFS pack files: macOS reclaims clean file-backed pages
+        // before swapping, while caching recently-written prefix chunks accelerates multi-turn restores 3-5x.
+        return false;
+    }
+
+    fn writeIovPositionalAll(fd: std.c.fd_t, iovs: []std.posix.iovec_const, off0: u64) !void {
+        var at: u64 = off0;
+        var next: usize = 0;
+        while (next < iovs.len) {
+            const rem = iovs[next..];
+            const count: c_uint = @intCast(@min(rem.len, max_run_iovecs));
+            const file_off: std.c.off_t = @intCast(at);
+            const rc = std.c.pwritev(fd, rem.ptr, count, file_off);
+            if (rc < 0) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                return error.InputOutput;
+            }
+            if (rc == 0) return error.InputOutput;
+            var wrote: usize = @intCast(rc);
+            at += wrote;
+            while (wrote > 0 and next < iovs.len) {
+                if (wrote < iovs[next].len) {
+                    iovs[next].base += wrote;
+                    iovs[next].len -= wrote;
+                    wrote = 0;
+                } else {
+                    wrote -= iovs[next].len;
+                    next += 1;
+                }
+            }
+        }
+    }
+
     /// Opens (or makes) pack `id`'s file. Past the process's descriptor quota it closes the least recently used idle
     /// pack and tries once more. Under `files.mutex`.
     fn openPackFile(self: *Vfs, id: u32, make: bool) !File {
@@ -1952,11 +2052,16 @@ pub const Vfs = struct {
                 self.vdir.createFile(self.io, name, .{ .read = true, .truncate = true })
             else
                 self.vdir.openFile(self.io, name, .{ .mode = if (self.opts.read_only) .read_only else .read_write });
-            return got catch |e| {
+            if (got) |f| {
+                if (packUseNoCache()) {
+                    _ = std.c.fcntl(f.handle, std.c.F.NOCACHE, @as(c_int, 1));
+                }
+                return f;
+            } else |e| {
                 if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
                 retried = true;
                 continue;
-            };
+            }
         }
     }
 

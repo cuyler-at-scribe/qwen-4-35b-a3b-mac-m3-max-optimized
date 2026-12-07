@@ -683,7 +683,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = indexScoresFcFilter,
     },
 
-    // ── src/sampler_draw.zig (1 kernel) ──
+    // ── src/sampler_draw.zig (4 kernels) ──
     .{
         .name = "sushi_sampler_draw",
         .header = sampler.HEADER,
@@ -704,6 +704,62 @@ const static_specs = [_]KernelSpec{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
         },
         .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_shortlist_draw",
+        .header = sampler.HEADER,
+        .source = sampler.SHORTLIST_SOURCE,
+        .inputs = &.{
+            .{ .name = "cands", .ty = fix(.uint32) },
+            .{ .name = "exact", .ty = par("T") },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "tok", .ty = fix(.uint32) },
+            .{ .name = "log_conf", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "N", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_sampler_topk_s1",
+        .header = sampler.HEADER,
+        .source = sampler.TOPK_STAGE1_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = par("T") },
+            .{ .name = "mask", .ty = fix(.bool_) },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "out_k", .ty = fix(.uint32) },
+            .{ .name = "out_i", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sampler_topk_s2",
+        .header = sampler.HEADER,
+        .source = sampler.TOPK_STAGE2_SOURCE,
+        .inputs = &.{
+            .{ .name = "in_k", .ty = fix(.uint32) },
+            .{ .name = "in_i", .ty = fix(.uint32) },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "tok", .ty = fix(.uint32) },
+        },
+        .params = &.{},
     },
 
     // ── src/trunk.zig (1 shared kernel; GDN step kernels live in src/qwen4/metallib.zig) ──

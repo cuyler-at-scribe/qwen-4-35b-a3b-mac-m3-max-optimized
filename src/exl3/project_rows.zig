@@ -206,6 +206,96 @@ const ROWS_HEAD: []const u8 =
 /// H128 + svh; otherwise each k split stores f32 partials that `ROWS_FINISH_SOURCE` sums.
 pub const ROWS_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_BODY, "PREP_SLOT", src_f16.LANE_ORDER_SLOT);
 
+/// Direct-indexed 1-dispatch top-K candidate rescoring on an STQ lm_head: each threadgroup
+/// owns one candidate `cid = cands[tg]` (`ot0 = (cid >> 7) * 8`), executes the exact same
+/// `ROWS_SOURCE` K-walk + H128 + `svh` fold for that 128-column block, and emits only lane
+/// `cid & 127` into `y[tg]`. Replaces the 9-dispatch trellis/svh gather + matmul + lane pick.
+pub const ROWS_RESCORE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
+    src_f16.metalReplaceFound(
+        ROWS_SOURCE,
+        "const uint ot0 = uint(threadgroup_position_in_grid.x) * TGT;",
+        "const uint cand_i = uint(threadgroup_position_in_grid.x);\nconst uint cid = cands[cand_i];\nconst uint ot0 = (cid >> 7u) * 8u;",
+    ),
+    \\    const auto yr = y + exl3_seg_at(r, ob, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+    \\    yr[0] = OutT(v.x * psc * float(svh[ob]));
+    \\    yr[32] = OutT(v.y * psc * float(svh[ob + 32u]));
+    \\    yr[64] = OutT(v.z * psc * float(svh[ob + 64u]));
+    \\    yr[96] = OutT(v.w * psc * float(svh[ob + 96u]));
+    ,
+    \\    const uint want = cid & 127u;
+    \\    if (want == lane) y[cand_i] = OutT(v.x * psc * float(svh[ob]));
+    \\    else if (want == lane + 32u) y[cand_i] = OutT(v.y * psc * float(svh[ob + 32u]));
+    \\    else if (want == lane + 64u) y[cand_i] = OutT(v.z * psc * float(svh[ob + 64u]));
+    \\    else if (want == lane + 96u) y[cand_i] = OutT(v.w * psc * float(svh[ob + 96u]));
+    ,
+);
+
+const ROWS_RESCORE_INS = [_][*:0]const u8{ "x", "trellis", "suh", "svh", "cands" };
+var rescore_kernel_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
+
+const RescoreKey = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    n: c_int,
+    k: c_int,
+    dt: mlx.mlx_dtype,
+};
+var rescore_cfgs: kernel_src.CfgCache(RescoreKey, 16) = .{};
+
+/// 1-dispatch direct-indexed STQ top-K rescoring for a single hidden row `x` `[1, in_dim]`
+/// against a `[1, in/16, out/16, n]` trellis bank at vocab indices `cands` `[K]` (uint32).
+/// Returns `[K]` in `x`'s dtype.
+pub fn projectRescoreTop32(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    cands: mlx.mlx_array,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    const tsh = mlx.getShape(trellis);
+    const csh = mlx.getShape(cands);
+    const dt = mlx.mlx_array_dtype(x);
+    if (xsh.len != 2 or xsh[0] != 1 or tsh.len != 4 or tsh[0] != 1 or csh.len != 1 or csh[0] <= 0) return error.BadExl3Shape;
+    const in_dim = xsh[1];
+    const out_dim = tsh[2] * 16;
+    if (tsh[1] * 16 != in_dim or @rem(in_dim, 128) != 0 or @rem(tsh[2], 8) != 0) return error.BadExl3Shape;
+    if (mlx.mlx_array_dtype(trellis) != .uint16 or mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_dtype(cands) != .uint32) return error.BadExl3Shape;
+    switch (dt) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
+    const rate = try kernels.packedRate(tsh[3]);
+    const rate_n: c_int = @intCast(rate.n);
+    const k_cands = csh[0];
+    kernels.setDecodeParams(dec);
+    const kernel = try kernel_src.codebookKernelWith(&rescore_kernel_slots, "sushi_exl3_rows_rescore", &ROWS_RESCORE_INS, &.{"y"}, ROWS_RESCORE_SOURCE, ROWS_HELPERS);
+    const key = RescoreKey{ .in_dim = in_dim, .out_dim = out_dim, .n = rate_n, .k = k_cands, .dt = dt };
+    const cfg = rescore_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const chunk: c_int = @min(in_dim, 2048);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{k_cands}, 1, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, k_cands * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        inline for (
+            .{ "NHW", "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD", "SB1", "SB2", "SB3" },
+            .{ rate_n, in_dim, out_dim, @as(c_int, 1), @as(c_int, 1), @as(c_int, 4), @as(c_int, 2), @as(c_int, 1), chunk, @as(c_int, 1), out_dim, out_dim, out_dim },
+        ) |name, v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, v));
+        rescore_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh, cands }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
+}
+
 pub const COLUMN_ADDRESS = "const uint OT = uint(OT_STRIDE);\ntrellis += size_t(OT_LO) * N;";
 pub const FOLD_COLUMN_ADDRESS = "const uint OT = (OT_STRIDE != 0) ? uint(OT_STRIDE) : (uint(ODIM) / TILE);\nif (OT_LO != 0) trellis += size_t(OT_LO) * N;";
 
@@ -2039,7 +2129,7 @@ fn projectRowsChunked(
 /// Attempts a single-dispatch counted BF16 launch (`.stored` for bf16 output, `.f32_out` for exact unrounded f32 output)
 /// for `1..COUNTED_ROWS_MAX` rows when the stream holds a counter page and `dyn_rows` is off; returns null otherwise.
 pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !?mlx.mlx_array {
-    if (dyn_rows or l.thru or l.groups < 1 or l.xDt() != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
+    if (dyn_rows or l.thru or l.groups < 1 or l.xDt() != .bfloat16 or l.rows < 1 or l.rows > COUNTED_BF16_ROWS_MAX) return null;
     if (l.groups != 1 and !std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)))) return null;
     const kind: Counted = switch (l.out_dt) {
         .bfloat16 => .stored,

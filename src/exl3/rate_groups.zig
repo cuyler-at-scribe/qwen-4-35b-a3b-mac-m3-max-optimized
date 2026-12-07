@@ -104,6 +104,68 @@ pub const Ragged = struct {
         return metaTable(s, words);
     }
 
+    /// Zero-copy 1-group `Ragged` view over a resident uniform `Bank` (retains the caller's trellis/suh/svh
+    /// storage via 1-D reshape views and builds only the 8 KiB per-expert metadata table), enabling the
+    /// prepared-mid `.split_down_prep` (S=1) and `.both_prep` (S>=2) `gatedFold` kernels on uniform packs.
+    pub fn initSingleBank(s: mlx.mlx_stream, bank: root.Bank) !Ragged {
+        var self: Ragged = .{};
+        errdefer self.deinit();
+        const g0 = mlx.getShape(bank.gate.trellis);
+        if (g0.len != 4 or g0[0] <= 0) return error.BadExl3Shape;
+        const e = g0[0];
+        self.hidden = g0[1] * 16;
+        self.inter = g0[2] * 16;
+        self.count = 1;
+        const projs = [3]root.Proj{ bank.gate, bank.up, bank.down };
+        for (projs, 0..) |p, pi| {
+            const sh = mlx.getShape(p.trellis);
+            const in_t = if (pi == 2) self.inter else self.hidden;
+            const out_t = if (pi == 2) self.hidden else self.inter;
+            if (sh.len != 4 or sh[0] != e or sh[1] * 16 != in_t or sh[2] * 16 != out_t) return error.BadExl3Shape;
+            const rate = exl3.kFromPackedDim(@intCast(sh[3])) orelse return error.BadExl3Shape;
+            self.rates[0][pi] = rate.n;
+        }
+        self.base[0] = 0;
+        self.experts_of[0] = @intCast(e);
+        self.experts = @intCast(e);
+
+        var meta: std.ArrayList(u32) = .empty;
+        defer meta.deinit(std.heap.page_allocator);
+        try meta.ensureTotalCapacity(std.heap.page_allocator, @as(usize, @intCast(e)) * 8);
+        const tiles: u64 = @intCast(@divExact(self.hidden, 16) * @divExact(self.inter, 16));
+        for (0..@intCast(e)) |local| {
+            meta.appendSliceAssumeCapacity(&.{ self.rates[0][0], self.rates[0][1], self.rates[0][2], 0 });
+            for (0..3) |pi| {
+                const at = local * tiles * self.rates[0][pi] / 2;
+                if (at > std.math.maxInt(u32)) return error.ResidentBytesOverflow;
+                meta.appendAssumeCapacity(@intCast(at));
+            }
+            meta.appendAssumeCapacity(@intCast(local));
+        }
+
+        const scope = host_side.enter(s);
+        defer scope.end();
+        for (projs, 0..) |p, pi| {
+            const len = std.math.cast(c_int, mlx.mlx_array_size(p.trellis)) orelse return error.ResidentBytesOverflow;
+            var flat = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_reshape(&flat, p.trellis, &[_]c_int{len}, 1, s));
+            self.trellis[pi] = flat;
+
+            var suh_ref = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(suh_ref);
+            try mlx.check(mlx.mlx_array_set(&suh_ref, p.suh));
+            self.suh[pi] = suh_ref;
+
+            var svh_ref = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(svh_ref);
+            try mlx.check(mlx.mlx_array_set(&svh_ref, p.svh));
+            self.svh[pi] = svh_ref;
+        }
+        self.meta = try metaTable(s, meta.items);
+        return self;
+    }
+
     /// Builds the ragged storage from per-group banks (lazy or evaluated); the banks stay the caller's.
     pub fn init(s: mlx.mlx_stream, banks: []const root.Bank) !Ragged {
         if (banks.len == 0 or banks.len > max_groups) return error.Exl3GroupMissing;
@@ -1730,6 +1792,7 @@ const GatedFoldKey = struct {
     rows: c_int,
     topk: c_int,
     nsplit: c_int = 0,
+    routed_group: c_int = 0,
     width: c_int,
     group: c_int,
     logit_group: c_int,
@@ -1784,8 +1847,8 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
             .header = head,
         },
         .down_prepared => .{
-            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, 0, k.tile_major),
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .group = k.routed_group, .nsplit = k.nsplit }),
+            .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.routed_group, k.tile_major),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
             .outs = &.{"y"},
             .header = head,
@@ -1798,8 +1861,8 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
             .header = head,
         },
         .pair_prepared => .{
-            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .split_proj = true, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, 0, k.tile_major),
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .group = k.routed_group, .split_proj = true, .nsplit = k.nsplit }),
+            .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.routed_group, k.tile_major),
             .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
             .header = head,
@@ -1819,6 +1882,7 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     try name.print(alloc, "sushi_rg_fold_{s}_{s}_w{d}", .{ @tagName(k.kind), @tagName(k.dec.codebook), k.dec.window.bits() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
+    if (k.routed_group > 0) try name.print(alloc, "_g{d}", .{k.routed_group});
     if (!down and k.logit) try name.appendSlice(alloc, "_logit");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     if (k.tr) |t| {
@@ -1906,11 +1970,15 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     };
     var launches: usize = 3;
 
-    const pair_layout = dp.pair_base_layout;
+    // Only engage `group = 2` deduplication when the precompiled SIMD trellis rider specs serve it.
+    const routed_group: c_int = if (dp.group == 2 and geo.tr != null and !geo.tr.?.gu.nax and pair_kind == .pair_prepared and down_kind == .down_prepared) 2 else 0;
+    if (routed_group > 0) kernels.logGroupedEngaged(routed_group);
+    const pair_layout = if (routed_group > 0) dp.pair_layout else dp.pair_base_layout;
     var key: GatedFoldKey = .{
         .kind = pair_kind,
         .rows = rows,
         .topk = topk,
+        .routed_group = routed_group,
         .width = geo.width,
         .group = geo.group,
         .logit_group = geo.logit_group,
@@ -1958,7 +2026,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
         _ = mlx.mlx_array_free(l);
     };
 
-    const down_layout = dp.down_base_layout;
+    const down_layout = if (routed_group > 0) dp.down_layout else dp.down_base_layout;
     key.kind = down_kind;
     key.logit = false;
     key.funnel = down_layout.funnel;

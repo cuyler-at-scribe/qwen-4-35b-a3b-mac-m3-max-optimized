@@ -226,7 +226,8 @@ pub const SIMD_TUNED = [_]SimdTuned{
 /// counter contention and redundant input prep) on M1..M4 Qwen4 trunk projections while keeping `rows=1..8`
 /// bit-identical across widths and leaving shared-expert and unmeasured shapes untouched.
 pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
-    // Qwen4-MoE (hidden=2048) trunk shapes.
+    // Qwen4-MoE (hidden=2048) trunk shapes — tuned to avoid 30-core M3 Max wave-tail cliffs
+    // (96 TGs -> 192 TGs via nsplit=2 single-dispatch counted; 128 TGs -> 256 TGs via nsplit=16).
     .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 2, .nsplit = 8 },
     .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 2, .nsplit = 4 },
@@ -577,6 +578,12 @@ pub fn decodePolicy(
                 .down_prep, .both_prep, .split_down_prep => .prepared,
             };
             prepared = down_kind == .prepared;
+            // On non-NAX hardware, enable `group = 2` in-kernel expert deduplication across
+            // multi-row verify widths on prepared routed chains (0 KLD change, fewer weight reads).
+            group = if (eligible and !naxAvailable(profile, overrides) and rows >= 2 and pair_kind == .prepared and down_kind == .prepared)
+                raggedGroup(geo, rows, nslots, true, overrides)
+            else
+                0;
             shared_first = overrides.shared_first orelse false;
         },
     }
@@ -623,7 +630,8 @@ pub fn uniformPreparedMid(geo: Geometry, rows: c_int, is_bf16: bool, overrides: 
     if (!is_bf16) return false;
     const wide_4096 = geo.hidden == 4096 and geo.inter == 2048 and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 1 and rows <= 8;
     const narrow_2560 = geo.hidden == 2560 and geo.inter == 640 and geo.experts > 0 and geo.experts <= 512 and geo.topk == 10 and rows >= 2 and rows <= 9;
-    return wide_4096 or narrow_2560;
+    const narrow_2048 = geo.hidden == 2048 and geo.inter == 512 and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 2 and rows <= 9;
+    return wide_4096 or narrow_2560 or narrow_2048;
 }
 
 /// A 1-row uniform pair keeps preparing its own K span; multi-row prepared chains run `pairPrepare`.
@@ -643,7 +651,8 @@ pub fn uniformDecodeGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: b
 pub fn gpuWindowPrefillOn(geo: Geometry) bool {
     if (geo.experts < 1) return false;
     return (geo.hidden == 4096 and geo.inter == 2048 and geo.experts <= 256 and geo.topk == 8) or
-        (geo.hidden == 2560 and geo.inter == 640 and geo.experts <= GPU_WINDOW_MAX_EXPERTS and geo.topk == 10);
+        (geo.hidden == 2560 and geo.inter == 640 and geo.experts <= GPU_WINDOW_MAX_EXPERTS and geo.topk == 10) or
+        (geo.hidden == 2048 and geo.inter == 512 and geo.experts <= 256 and geo.topk == 8);
 }
 
 /// Resolves the complete uniform-rate MoE decode/verify/prefill policy.
@@ -907,7 +916,8 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
                 const p_gr = decodePolicyCurrent(.gated_rider, c.geo, rows, nslots, false, .{});
                 try t.expectEqual(!c.want_uf_prep and in_decode, p_gr.eligible);
                 try t.expectEqual(if (rows == 1) c.want_gated_1 else c.want_gated_2, p_gr.gated_mode);
-                try t.expectEqual(@as(c_int, 0), p_gr.group);
+                const want_gr_group: c_int = if (p_gr.eligible and !is_nax and rows >= 2 and c.want_gated_2 == .both_prep and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
+                try t.expectEqual(want_gr_group, p_gr.group);
                 try t.expect(!p_gr.shared_nax);
                 try t.expect(!p_gr.shared_first);
                 if (c.want_gated_1 == .fused) {

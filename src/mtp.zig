@@ -496,6 +496,27 @@ fn rescoreStqTop32(
     if (@rem(out_tiles, 8) != 0) return error.UnsupportedDraftHeadShape;
     const nblocks = @divExact(out_tiles, 8);
     const dec = headTrellisDecode(target) orelse return error.TrunkQuantMissing;
+    const xsh = mlx.getShape(x_row);
+    const in_dim = in_tiles * 16;
+
+    // 1-dispatch direct-indexed STQ top-32 rescoring: avoids the 6.29 MB trellis/svh gather
+    // copy and 8 auxiliary MLX dispatches while matching `ROWS_SOURCE` K-walk + H128 + svh.
+    if (xsh.len > 0 and xsh.len <= 8 and mlx.mlx_array_size(x_row) == @as(usize, @intCast(in_dim)) and
+        @rem(in_dim, 128) == 0 and mlx.mlx_array_dtype(cands) == .uint32)
+    {
+        var x2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2);
+        try mlx.check(mlx.mlx_reshape(&x2, x_row, &[_]c_int{ 1, in_dim }, 2, s));
+        const picked = try sushi_exl3.project_rows.projectRescoreTop32(s, x2, target.head.w, target.head.s, target.head.b, cands, dec);
+        defer _ = mlx.mlx_array_free(picked);
+        var out_shape: [8]c_int = undefined;
+        @memcpy(out_shape[0..xsh.len], xsh);
+        out_shape[xsh.len - 1] = TOP32_K;
+        var exact = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(exact);
+        try mlx.check(mlx.mlx_reshape(&exact, picked, &out_shape, xsh.len, s));
+        return exact;
+    }
 
     const c128_val: u32 = 128;
     const c128 = try mlx.newData(&c128_val, &.{}, .uint32);
@@ -553,7 +574,6 @@ fn rescoreStqTop32(
     defer _ = mlx.mlx_array_free(picked);
     try mlx.check(mlx.mlx_take_axis(&picked, block_flat, gather_idx, 0, s));
 
-    const xsh = mlx.getShape(x_row);
     var out_shape: [8]c_int = undefined;
     if (xsh.len == 0 or xsh.len > out_shape.len) return error.UnsupportedDraftHeadShape;
     @memcpy(out_shape[0..xsh.len], xsh);

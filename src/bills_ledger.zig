@@ -227,15 +227,17 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
     const narrow_arena = try choice.arena.of(b.min);
     const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, ledgerAutoWindow(config)));
     const tokens: u64 = @max(ctx.tokens, 1);
+    const auto_cap: u64 = arch_config.autoChunkCtxCap(config);
+    const size_tokens: u64 = if (ctx.source == .auto and auto_cap > 0 and tokens > auto_cap) auto_cap else tokens;
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     if (ctx.tokens > 0) {
         const cands = staticChunkCandidates(b, &buf);
         for (cands) |c| {
             const a = if (c == b.min) narrow_arena else try choice.arena.of(c);
             const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
-            if (a +| conc *| t.at(tokens) <= room) return .{ .chunk = c };
+            if (a +| conc *| t.at(size_tokens) <= room) return .{ .chunk = c };
         }
-        if (conc > 1 and cands.len > 0 and narrow_arena +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
+        if (conc > 1 and cands.len > 0 and narrow_arena +| narrow.at(size_tokens) <= room) return .{ .chunk = b.min };
     }
     return .{ .refused = .{ .min = b.min, .needed = narrow_arena +| narrow.at(tokens), .free = room, .context = ctx.source } };
 }

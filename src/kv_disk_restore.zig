@@ -1288,6 +1288,27 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer self.allocator.free(present);
             @memset(present, false);
 
+            // Fast zero-GPU-copy Cooler path: inspect chunk 0's header once, allocate final
+            // `KVCache` Metal buffers directly via `hostFilled`, queue ALL chunks across ALL layers
+            // into one pack-order `vt.Reader`, and read in parallel across 4 threads straight into
+            // the final `MTLBuffer`s — zero temp buffers, zero GPU `slice_update`, zero `mlx_synchronize`!
+            if (mlx.engine.isStream(s) and n_chunks > 0) blk_direct: {
+                const direct_ok = restoreKvDirectCooler(self, e, n_chunks, limit, allow_empty_chunks, n_layers, kinds, dsts, present, s) catch |err| switch (err) {
+                    error.ChunkHasExtraRows, error.ChunkShapeMismatch => false,
+                    else => return err,
+                };
+                if (direct_ok) {
+                    installRestoredKv(cache, dsts, present, kinds.len, limit);
+                    return;
+                }
+                for (dsts) |*d| {
+                    d.deinit();
+                    d.* = .none;
+                }
+                @memset(present, false);
+                break :blk_direct;
+            }
+
             var chunk_i: u32 = 0;
             while (chunk_i < n_chunks) : (chunk_i += 1) {
                 // A chunk the index names but the disk lacks fails every later restore the same way.
@@ -1309,6 +1330,139 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             }
 
             installRestoredKv(cache, dsts, present, kinds.len, limit);
+        }
+
+        fn restoreKvDirectCooler(
+            self: *DiskTier,
+            e: *IndexEntry,
+            n_chunks: u32,
+            limit: u32,
+            allow_empty_chunks: bool,
+            n_layers: usize,
+            kinds: []const []const u8,
+            dsts: []mlx_pages.InPlace,
+            present: []bool,
+            s: mlx.mlx_stream,
+        ) !bool {
+            const scope = mlx.engine.enter(s);
+            defer scope.end();
+
+            var hdr_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer hdr_arena.deinit();
+            const aa = hdr_arena.allocator();
+
+            const path0 = try std.fmt.allocPrint(aa, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, e.id, @as(u32, 0) });
+            const hdr0 = self.fs.inspectHeader(path0, aa) catch |err| {
+                if (!index.chunkOnDisk(self, e, 0)) index.poisonEntry(self, e, "chunk file missing or short");
+                return err;
+            };
+
+            const SlotMeta = struct {
+                base: [*]u8 = undefined,
+                rows_held: usize = 0,
+                dtype: mlx.mlx_dtype = .float32,
+                d0: c_int = 0,
+                d1: c_int = 0,
+                d3: c_int = 0,
+                valid: bool = false,
+            };
+            const slots = try aa.alloc(SlotMeta, n_layers * kinds.len);
+            @memset(slots, .{});
+
+            // Build lookup over chunk 0 header entries.
+            var hdr_map: std.StringHashMapUnmanaged(vt.HeaderEntryInfo) = .empty;
+            try hdr_map.ensureTotalCapacity(aa, @intCast(hdr0.len));
+            for (hdr0) |info| hdr_map.putAssumeCapacity(info.key, info);
+
+            var key_buf: [32]u8 = undefined;
+            var expected_tensors: usize = 0;
+            for (0..n_layers) |li| {
+                const k0 = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kinds[0] });
+                if (!hdr_map.contains(k0)) continue;
+                present[li] = true;
+                var parts: [6]u64 = undefined;
+                var metas: [6]vt.HeaderEntryInfo = undefined;
+                for (kinds, 0..) |kind, ki| {
+                    const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
+                    const info = hdr_map.get(key) orelse return error.DiskCacheCorruptChunk;
+                    if (info.shape.len != 4 or info.shape[0] <= 0 or info.shape[1] <= 0 or info.shape[2] <= 0 or info.shape[3] <= 0)
+                        return error.DiskCacheCorruptChunk;
+                    const elems = std.math.mul(u64, @as(u64, @intCast(info.shape[0])) * @as(u64, @intCast(info.shape[1])), @as(u64, @intCast(info.shape[3]))) catch return error.DiskCacheCorruptChunk;
+                    parts[ki] = std.math.mul(u64, elems, info.itemsize) catch return error.DiskCacheCorruptChunk;
+                    metas[ki] = info;
+                }
+                const rows_held: usize = @intCast(trunk.KVCache.heldRows(0, limit, .{ .end = limit }, parts[0..kinds.len]));
+                for (0..kinds.len) |ki| {
+                    const info = metas[ki];
+                    var dst_bytes: []u8 = undefined;
+                    const arr = mlx.engine.hostFilled(info.dtype, &[_]c_int{ info.shape[0], info.shape[1], @intCast(rows_held), info.shape[3] }, &dst_bytes) orelse return error.MlxError;
+                    dsts[li * kinds.len + ki] = mlx_pages.InPlace.adopt(arr, .paged);
+                    slots[li * kinds.len + ki] = .{
+                        .base = dst_bytes.ptr,
+                        .rows_held = rows_held,
+                        .dtype = info.dtype,
+                        .d0 = info.shape[0],
+                        .d1 = info.shape[1],
+                        .d3 = info.shape[3],
+                        .valid = true,
+                    };
+                    expected_tensors += 1;
+                }
+            }
+            if (!allow_empty_chunks and n_layers > 0 and expected_tensors == 0) return error.DiskCacheCorruptChunk;
+
+            // Map every expected tensor key to its slot index for O(1) lookup across all chunks.
+            var slot_map: std.StringHashMapUnmanaged(usize) = .empty;
+            try slot_map.ensureTotalCapacity(aa, @intCast(expected_tensors));
+            for (0..n_layers) |li| {
+                if (!present[li]) continue;
+                for (kinds, 0..) |kind, ki| {
+                    const key = try std.fmt.allocPrint(aa, "l{d}.{s}", .{ li, kind });
+                    slot_map.putAssumeCapacity(key, li * kinds.len + ki);
+                }
+            }
+
+            var reader = self.fs.reader();
+            defer reader.deinit();
+
+            const ResolveCtx = struct {
+                slot_map: *const std.StringHashMapUnmanaged(usize),
+                slots: []const SlotMeta,
+                c0: usize,
+                need: usize,
+                fn resolve(ctx: @This(), key: []const u8) ?vt.StridedTarget {
+                    const si = ctx.slot_map.get(key) orelse return null;
+                    const sm = ctx.slots[si];
+                    if (!sm.valid) return null;
+                    return .{
+                        .base = sm.base,
+                        .dst_rows = sm.rows_held,
+                        .row_off = ctx.c0,
+                        .need_rows = ctx.need,
+                        .dtype = sm.dtype,
+                        .d0 = sm.d0,
+                        .d1 = sm.d1,
+                        .d3 = sm.d3,
+                    };
+                }
+            };
+
+            var chunk_i: u32 = 0;
+            while (chunk_i < n_chunks) : (chunk_i += 1) {
+                errdefer if (!index.chunkOnDisk(self, e, chunk_i)) index.poisonEntry(self, e, "chunk file missing or short");
+                const c0: u64 = @as(u64, chunk_i) * self.chunk_tokens;
+                const need: u64 = @min(@as(u64, self.chunk_tokens), limit - c0);
+                const path = try std.fmt.allocPrint(aa, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, e.id, chunk_i });
+                const matched = try self.fs.addStrided(&reader, path, ResolveCtx{
+                    .slot_map = &slot_map,
+                    .slots = slots,
+                    .c0 = @intCast(c0),
+                    .need = @intCast(need),
+                }, ResolveCtx.resolve);
+                if (matched != expected_tensors) return error.DiskCacheCorruptChunk;
+            }
+            try reader.readAllParallel();
+            return true;
         }
 
         pub fn restoredRows(_: *DiskTier, chunk0: *const safetensors.Loaded, li: usize, kinds: []const []const u8, limit: u32, s: mlx.mlx_stream) !u64 {

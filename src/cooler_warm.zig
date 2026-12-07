@@ -329,15 +329,15 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         try request(io, a, xfm, ids[0 .. c.indexer_budget - 8], spec, .{ .temperature = 0 }, 48, 0);
         stages.record("indexer");
     }
-    if (spec.drafter) |d| {
+    if (spec.drafter) |d| if (c.max_concurrent != 1) {
         for ([_]sampler.SamplingParams{ .{ .temperature = 0 }, sampled[3] }) |sp| {
-            for (2..4) |rows| {
+            for (2..@min(@as(usize, 4), @max(@as(usize, c.max_concurrent), 2) + 1)) |rows| {
                 const prompts = [_][]const u32{ ids[0..9], ids[0..40], ids[0..23] };
                 try joinedRounds(io, a, xfm, d, prompts[0..rows], sp, 12);
             }
         }
         stages.record("joined_rounds");
-    }
+    };
     try joinedRows(io, a, xfm, ids);
     stages.record("joined_rows");
     if (c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0) try imageRequest(io, a, xfm, spec.drafter, .{ .temperature = 0 }, 40, 16, 16);
@@ -452,7 +452,7 @@ pub fn joinedRounds(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: gene
 /// An arch whose rows need a request's own state from the scheduler warms them itself.
 pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32) !void {
     const arch_sched = @import("arch/sched.zig");
-    const most = @min(arch_sched.coolerRows(&xfm.config).rows, trunk_mod.MAX_BATCH_ROWS);
+    const most = @min(arch_sched.coolerRows(&xfm.config).rows, @min(trunk_mod.MAX_BATCH_ROWS, @max(@as(usize, xfm.config.max_concurrent), 1)));
     if (most < 2 or !arch_sched.hasRowsForward(xfm)) return;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();

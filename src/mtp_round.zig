@@ -309,10 +309,16 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
         // Rerank drafts skip the head's own logits projection entirely:
         // the token comes off the coarse readout's re-scored shortlist,
         // greedily (argmax) or sampled from a q over those 32 rows.
+        // On Cooler position-keyed sampled chains (`chain.q_probs == null`), `shortlistDrawWithConf`
+        // emits the shortlist log-confidence directly in the same 32-lane launch, keeping draft
+        // rerank enabled across two-chunk Chunk A steps as well.
+        const conf_needed = chain.conf_arrs != null and i < chain.plan.m_lo;
+        const sampled_step = !sampler.isGreedyTemperature(draft_sampling.temperature);
+        const shortlist_conf = rerank_drafts and sampled_step and chain.q_probs == null and conf_needed;
         const path = mtpDraftStepPath(
             rerank_drafts,
-            !sampler.isGreedyTemperature(draft_sampling.temperature),
-            chain.conf_arrs != null and i < chain.plan.m_lo,
+            sampled_step,
+            conf_needed and !shortlist_conf,
         );
         const use_rerank = path != .full_logits;
         // `want_logits: bool` could not tell a rerank draft from a history
@@ -386,6 +392,13 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                     slots[i] = prop.q;
                     chain.n_qp = i + 1;
                     try glue_sl.keep(&slots[i]);
+                } else if (shortlist_conf) {
+                    const drew = try sampler.shortlistDrawWithConf(sl, at, s);
+                    chain.draft_arrs[i] = drew.id;
+                    chain.n_drafted = i + 1;
+                    chain.conf_arrs.?[i] = drew.log_conf;
+                    chain.n_conf = i + 1;
+                    try glue_sl.keep(&chain.conf_arrs.?[i]);
                 } else {
                     chain.draft_arrs[i] = try sampler.shortlistDraw(sl, at, s);
                     chain.n_drafted = i + 1;
@@ -397,6 +410,14 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 // the verify the one-hot q that proposal really has.
                 const id = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
                 try argmaxDraftIntoChain(xfm, id, chain, i, xfm.lmHeadRows(), s);
+                if (shortlist_conf) {
+                    const glue_fb = try arch_cooler.beginGlue(xfm);
+                    errdefer glue_fb.abort();
+                    chain.conf_arrs.?[i] = try mlx.newFloat(-10.0);
+                    chain.n_conf = i + 1;
+                    try glue_fb.keep(&chain.conf_arrs.?[i]);
+                    try glue_fb.end();
+                }
             }
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;

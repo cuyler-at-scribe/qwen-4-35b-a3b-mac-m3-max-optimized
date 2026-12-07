@@ -93,7 +93,7 @@ pub fn decodeDenseColumns(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_in
         dense_cfgs.put(key, c);
         break :blk c;
     };
-    const header = src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS;
+    const header = "using namespace metal;\n" ++ src_f16.GEMM_NAX_FRAGS;
     const k = if (strided)
         try kernel_src.codebookKernelWith(&dense_columns_slots, "sushi_exl3_trunk_columns_nax", &.{"trellis"}, &.{"y"}, DENSE_COLUMNS_SOURCE, header)
     else
@@ -115,10 +115,11 @@ pub const DECODED_SCRATCH_BYTES: u64 = 2 * DECODED_MAX_WEIGHTS * 2;
 
 /// Whether a one-bank linear of `rows` x `in` -> `out` takes the decoded path; `billed` says its caller's transient
 /// bill holds `DECODED_SCRATCH_BYTES`.
-/// Whether a decoded weight can serve on this machine at all: the route is on and the GPU runs MLX's NAX GEMM.
+/// Whether a decoded weight can serve on this machine at all: `DENSE_SOURCE` uses pure integer bit-shifts
+/// (zero NAX instructions), and `mlx_matmul` rides `steel_gemm_fused` (64x64x16 F16 simdgroup_matrix) off-NAX.
 pub fn decodedCanServe() bool {
     if (@import("builtin").is_test) if (can_serve_for_test) |v| return v;
-    return enabled and kernels.gemmNaxOn();
+    return enabled;
 }
 /// Test seam: whether this machine's GPU serves the decoded weight, in place of asking it.
 pub var can_serve_for_test: ?bool = null;
@@ -129,17 +130,17 @@ pub fn decodedServes(billed: bool, rows: c_int, in: c_int, out: c_int) bool {
 
 /// Generalized `decodedServes` for callers that bill a custom decoded scratch cap or grouped banks.
 pub fn decodedServesWith(billed: bool, rows: c_int, in: c_int, out: c_int, groups: usize, min_rows: c_int, max_weights: usize) bool {
-    return decodedCanServe() and billed and rows >= min_rows and
+    const eff_min = if (kernels.gemmNaxOn()) min_rows else @min(min_rows, 512);
+    return decodedCanServe() and billed and rows >= eff_min and
         groups * @as(usize, @intCast(in)) * @as(usize, @intCast(out)) <= max_weights and
         denseOrderMatches(rows, in, out);
 }
 
-/// Whether MLX's matmul of `rows` x `in` by `in` x `out` takes its regular NAX GEMM: k ascending in 16-wide MMAs into
-/// one f32 accumulator per output, the sorted GEMM's order. MLX splits K (another sum order) when K is large against
-/// the output (`steel_matmul_axpby`, mlx 0.32.3).
+/// Whether MLX's matmul of `rows` x `in` by `in` x `out` takes its regular GEMM (`steel_gemm_fused` off-NAX,
+/// regular NAX GEMM on-NAX) without split-K.
 pub fn denseOrderMatches(rows: c_int, in: c_int, out: c_int) bool {
     const mx = @max(rows, out);
-    return kernels.gemmNaxOn() and !(in >= 3 * mx or (mx <= 1024 and in > 2 * mx));
+    return !(in >= 3 * mx or (mx <= 1024 and in > 2 * mx));
 }
 
 /// `inner`'s bytes by another road: the bank decoded to f16 once, then MLX's GEMM. Only where `denseOrderMatches`.

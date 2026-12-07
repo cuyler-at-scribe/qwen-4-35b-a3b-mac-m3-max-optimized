@@ -285,7 +285,7 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
         (if (mlx.engine.isStream(self.s)) @min(@import("qwen4_sched.zig").rowCap(&self.config) orelse 16, MAX_BATCH_ROWS) else 16)
     else
         7;
-    const max_rows: usize = @min(specWarmGroupRows(group_cap), MAX_BATCH_ROWS);
+    const max_rows: usize = @min(specWarmGroupRows(group_cap), @min(MAX_BATCH_ROWS, @max(@as(usize, self.config.max_concurrent), 1)));
 
     var slots: [MAX_BATCH_ROWS]*SpecWarmSlot = undefined;
     var n_slots: usize = 0;

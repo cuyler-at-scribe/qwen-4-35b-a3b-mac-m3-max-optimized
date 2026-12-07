@@ -78,7 +78,7 @@ const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
 pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
-pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .ssd_tables = &.{".ple.ple_embedding.ngram_embedding.shard_"}, .resident_bf16 = true, .mtp_head_markers = &.{ "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\"" }, .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
+pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .ssd_tables = &.{".ple.ple_embedding.ngram_embedding.shard_"}, .resident_bf16 = true, .mtp_head_markers = &.{ "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\"" }, .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096, .auto_chunk_ctx_cap = 262_144 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
 pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
@@ -276,7 +276,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const bills_ledger = @import("../bills_ledger.zig");
     const reach: usize = bills_ledger.recordReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
-    const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
+    const joined: usize = @min(qwen4_sched.rowCap(&xfm.config) orelse 1, @max(@as(usize, xfm.config.max_concurrent), 1));
     const masks: qwen4_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
     const vision_tower: ?*@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.keeps_tower)
         (if (loaded_tower) |t| if (std.meta.activeTag(t.arch) == .qwen4) &t.arch.qwen4 else null else null)

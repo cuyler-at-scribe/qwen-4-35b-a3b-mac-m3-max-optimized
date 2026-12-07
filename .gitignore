@@ -3,6 +3,8 @@ zig-out/
 
 # Pinned Zig release, staged at build time by scripts/fetch-zig.sh (not vendored)
 /.zig-toolchain
+# Optional local no-sudo Metal toolchain mount
+/.metal-toolchain/
 # .claude stays private (settings.local.json, locks) EXCEPT checked-in project skills and agent definitions
 .claude/*
 !.claude/skills/

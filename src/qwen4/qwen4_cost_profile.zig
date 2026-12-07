@@ -450,13 +450,13 @@ pub const MTP_EV_QWEN4_STQ_NAX_COSTS: MtpEvCosts = .{
 /// to 0.32 where non-NAX verify exits decode-rows for sorted GEMM) replaces the
 /// dense-27B `.generic` prior (per_pos_lo=0.10) without over-throttling code.
 pub const MTP_EV_QWEN4_STQ_SIMD_COSTS: MtpEvCosts = .{
-    .draft = 0.06,
-    .per_pos_lo = 0.145,
-    .per_pos_hi = 0.205,
+    .draft = 0.045,
+    .per_pos_lo = 0.125,
+    .per_pos_hi = 0.170,
     .flat_max = 4,
     .sync = 0.02,
     .nax_from = 7,
-    .per_pos_nax = 0.32,
+    .per_pos_nax = 0.28,
 };
 
 test "qwen4 G17 cost surfaces carry explicit calibrated costs" {

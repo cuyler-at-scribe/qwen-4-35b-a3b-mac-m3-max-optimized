@@ -543,23 +543,58 @@ pub fn shortlistProposalRows(
     return .{ .ids = ids, .qs = qs };
 }
 
+pub const ShortlistDrawConf = struct { id: mlx.mlx_array, log_conf: mlx.mlx_array };
+
+/// A draft off the rerank shortlist on the engine (`engineDraws`), also returning the unscaled shortlist
+/// log-confidence `raw[picked] - logsumexp(raw)` in one 32-lane kernel launch (`sushi_shortlist_draw`).
+pub fn shortlistDrawWithConf(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !ShortlistDrawConf {
+    const n: usize = mlx.mlx_array_size(sl.exact);
+    const root = sampling.draw_root orelse {
+        _ = mlx.engine.refuse("sampler draw", "a draw on the engine needs the request's draw root for its key");
+        return error.EngineDrawNeedsRoot;
+    };
+    const key = random.drawKey(root, sampling.draw);
+    if (n >= 1 and n <= 32) {
+        var flat_exact = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat_exact);
+        try mlx.check(mlx.mlx_reshape(&flat_exact, sl.exact, &[_]c_int{@intCast(n)}, 1, s));
+        var flat_cands = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat_cands);
+        try mlx.check(mlx.mlx_reshape(&flat_cands, sl.cands, &[_]c_int{@intCast(n)}, 1, s));
+        const res = try sampler_draw.shortlist(flat_cands, flat_exact, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, key, s);
+        defer _ = mlx.mlx_array_free(res.tok);
+        errdefer _ = mlx.mlx_array_free(res.log_conf);
+        var id = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(id);
+        try mlx.check(mlx.mlx_astype(&id, res.tok, .int32, s));
+        return .{ .id = id, .log_conf = res.log_conf };
+    }
+    return error.SamplerDrawUnsupported;
+}
+
 /// A draft off the rerank shortlist on the engine (`engineDraws`): the shortlist's logits at their own vocab ids, -inf
 /// elsewhere, so each id takes the noise the target's draw at the same position gives it; an argmax depth takes the
 /// shortlist's argmax.
 pub fn shortlistDraw(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     if (isGreedyTemperature(sampling.temperature)) return mtp_mod.shortlistArgmax(s, sl);
-    const n = mlx.getShape(sl.exact)[mlx.getShape(sl.exact).len - 1];
+    const n: usize = mlx.mlx_array_size(sl.exact);
+    if (n >= 1 and n <= 32 and sampling.draw_root != null) {
+        const res = try shortlistDrawWithConf(sl, sampling, s);
+        _ = mlx.mlx_array_free(res.log_conf);
+        return res.id;
+    }
+    const n_c = mlx.getShape(sl.exact)[mlx.getShape(sl.exact).len - 1];
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
     {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, sl.exact, &[_]c_int{ 1, n }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&flat, sl.exact, &[_]c_int{ 1, n_c }, 2, s));
         try mlx.check(mlx.mlx_astype(&row, flat, .float32, s));
     }
     var cand_row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cand_row);
-    try mlx.check(mlx.mlx_reshape(&cand_row, sl.cands, &[_]c_int{ 1, n }, 2, s));
+    try mlx.check(mlx.mlx_reshape(&cand_row, sl.cands, &[_]c_int{ 1, n_c }, 2, s));
     const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     var floor = mlx.mlx_array_new();
@@ -579,12 +614,14 @@ pub fn shortlistDraw(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx
 /// The serial step's draws of a verify block's first `1 + m` rows (`[1, >= 1+m, V]` logits, shifted as the serial step
 /// shifts them): row j under the key of the position `sampling.draw + j`, as a lazy `[1+m]`.
 pub fn verifyDraws(logits: mlx.mlx_array, m: u32, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(logits);
+    const fuse_mask = sh.len == 3 and sh[2] > 0 and sampling.suppress_mask != null and sampler_draw.topkFastFits(@intCast(sh[2]), sampling.top_k);
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
-    if (sampling.suppress_mask) |mask| try applySuppressMask(&masked, logits, mask, s);
-    const rows2d = try spec_types.verifyRows2d(if (sampling.suppress_mask != null) masked else logits, m, s);
+    if (!fuse_mask) if (sampling.suppress_mask) |mask| try applySuppressMask(&masked, logits, mask, s);
+    const rows2d = try spec_types.verifyRows2d(if (!fuse_mask and sampling.suppress_mask != null) masked else logits, m, s);
     defer _ = mlx.mlx_array_free(rows2d);
-    return engineDraws(rows2d, sampling, s);
+    return engineDrawsMasked(rows2d, if (fuse_mask) sampling.suppress_mask else null, sampling, s);
 }
 
 /// One row's `[1, 32]` shortlist density as the dense `[1, V]` q the verify
@@ -796,16 +833,17 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     // and is only materialized when a mask exists — the fast path below
     // exists to save ONE FFI call per decode step, so the no-mask case (every
     // non-suppressing model) must not spend two on an empty array.
+    const fuse_mask = host.own and !isGreedyTemperature(sampling.temperature) and in_sh.len == 3 and in_sh[2] > 0 and sampling.suppress_mask != null and sampler_draw.topkFastFits(@intCast(in_sh[2]), sampling.top_k);
     var suppressed: mlx.mlx_array = .{ .ctx = null };
     defer if (suppressed.ctx != null) {
         _ = mlx.mlx_array_free(suppressed);
     };
-    const logits = if (sampling.suppress_mask) |m| blk: {
+    const logits = if (!fuse_mask) (if (sampling.suppress_mask) |m| blk: {
         suppressed = mlx.mlx_array_new();
         // A mask that could not be applied fails the draw: the unmasked row would hand out a reserved id.
         try applySuppressMask(&suppressed, logits_in, m, s);
         break :blk suppressed;
-    } else logits_in;
+    } else logits_in) else logits_in;
 
     const shape = mlx.getShape(logits);
     const seq_len = shape[1];
@@ -853,7 +891,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     }
 
     if (host.own) {
-        const drawn = engineDraws(current, sampling, s);
+        const drawn = engineDrawsMasked(current, if (fuse_mask) sampling.suppress_mask else null, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = .{};
         return drawn;
@@ -1082,6 +1120,10 @@ fn categorical(res: *mlx.mlx_array, row: mlx.mlx_array, sampling: SamplingParams
 /// key of the position `sampling.draw + j`, in one kernel (`sampler_draw`). A serial step and a DSpark row both draw
 /// here, so one position gives one token whichever of them draws it. A request with no root for its keys is refused.
 pub fn engineDraws(rows2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    return engineDrawsMasked(rows2d, null, sampling, s);
+}
+
+pub fn engineDrawsMasked(rows2d: mlx.mlx_array, suppress_mask: ?mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const root = sampling.draw_root orelse {
         _ = mlx.engine.refuse("sampler draw", "a draw on the engine needs the request's draw root for its key");
         return error.EngineDrawNeedsRoot;
@@ -1090,7 +1132,7 @@ pub fn engineDraws(rows2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_s
     var keys: [sampler_draw.max_rows][2]u32 = undefined;
     if (n > keys.len) return error.SamplerDrawUnsupported;
     for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root, sampling.draw +% j);
-    return sampler_draw.rows(rows2d, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..n], s);
+    return sampler_draw.rowsMasked(rows2d, suppress_mask, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..n], s);
 }
 
 /// The engine's draws of joined rows `rows2d` (`[rows, vocab]`, masked, before temperature), one request a row under

@@ -501,6 +501,25 @@ fn loadPinned(src: *Source, s: mlx.mlx_stream) !Loaded {
     defer if (scope) |sc| sc.end();
     var loaded = Loaded.init(src.vfs.allocator);
     errdefer loaded.deinit();
+    if (mlx.engine.isStream(s) and src.entries.len > 1) {
+        // Coalesce ALL tensors of the file into one pack-order read pass (and multi-threaded NVMe
+        // `preadv` + parallel XXH3 verify when >= 2 MiB) directly into Cooler Metal buffers.
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(src.vfs.allocator);
+        for (src.entries) |*e| {
+            var dst: []u8 = undefined;
+            const arr = mlx.engine.hostFilled(e.dtype, e.shape, &dst) orelse return error.MlxError;
+            errdefer _ = mlx.mlx_array_free(arr);
+            if (dst.len != e.nbytes) return error.VfsCorrupt;
+            try loaded.put(e.key, arr);
+            try queueEntry(&items, src.vfs.allocator, src, e, dst);
+        }
+        std.mem.sort(Item, items.items, {}, Item.before);
+        var bad: usize = 0;
+        try readItemsParallel(src.vfs, items.items, &bad);
+        for (src.meta) |m| try loaded.putMeta(m.key, m.value);
+        return loaded;
+    }
     const BlockFill = struct {
         src: *Source,
         e: *const Entry,
@@ -645,6 +664,217 @@ fn readRunOf(vfs: *Vfs, dsts: *std.ArrayList([]u8), items: []const Item, at: usi
     return j;
 }
 
+const RunRange = struct { start: usize, end: usize };
+
+/// Executes a sorted `items` list across up to 4 worker threads when large (`>= 2 MiB`, `>= 2` runs),
+/// partitioning contiguous pack runs into `<= 4 MiB` chunks for concurrent lock-free `preadv` + NEON XXH3.
+fn readItemsParallel(vfs: *Vfs, items: []const Item, bad: *usize) !void {
+    if (items.len == 0) return;
+    var total_bytes: u64 = 0;
+    for (items) |it| total_bytes += it.bytes();
+
+    if (total_bytes < 2 * 1024 * 1024) {
+        var dsts: std.ArrayList([]u8) = .empty;
+        defer dsts.deinit(vfs.allocator);
+        var at: usize = 0;
+        while (at < items.len) at = try readRunOf(vfs, &dsts, items, at, std.math.maxInt(u64), bad);
+        return;
+    }
+
+    const max_chunk: u64 = 4 * 1024 * 1024;
+    var runs: std.ArrayList(RunRange) = .empty;
+    defer runs.deinit(vfs.allocator);
+    var at: usize = 0;
+    while (at < items.len) {
+        const first = items[at];
+        var end_off = first.off;
+        var bytes: u64 = 0;
+        var j = at;
+        while (j < items.len) : (j += 1) {
+            const it = items[j];
+            if (it.pack != first.pack or it.off != end_off) break;
+            if (j > at and it.bytes() > max_chunk -| bytes) break;
+            end_off = std.math.add(u64, end_off, it.bytes()) catch {
+                bad.* = j;
+                return error.VfsCorrupt;
+            };
+            bytes += it.bytes();
+        }
+        try runs.append(vfs.allocator, .{ .start = at, .end = j });
+        at = j;
+    }
+
+    if (runs.items.len < 2) {
+        var dsts: std.ArrayList([]u8) = .empty;
+        defer dsts.deinit(vfs.allocator);
+        var idx: usize = 0;
+        while (idx < items.len) idx = try readRunOf(vfs, &dsts, items, idx, std.math.maxInt(u64), bad);
+        return;
+    }
+
+    const n_workers: usize = @min(@as(usize, 4), runs.items.len);
+    const Ctx = struct {
+        vfs: *Vfs,
+        items: []const Item,
+        runs: []const RunRange,
+        next: std.atomic.Value(usize),
+        has_err: std.atomic.Value(bool),
+        err_mu: std.Io.Mutex,
+        first_err: ?anyerror,
+        first_bad: usize,
+
+        fn work(ctx: *@This()) void {
+            var dsts: std.ArrayList([]u8) = .empty;
+            defer dsts.deinit(std.heap.page_allocator);
+            while (!ctx.has_err.load(.acquire)) {
+                const ri = ctx.next.fetchAdd(1, .monotonic);
+                if (ri >= ctx.runs.len) break;
+                const r = ctx.runs[ri];
+                dsts.clearRetainingCapacity();
+                const first = ctx.items[r.start];
+                for (ctx.items[r.start..r.end]) |it| {
+                    dsts.ensureUnusedCapacity(std.heap.page_allocator, it.outer) catch |e| {
+                        ctx.recordErr(e, r.start);
+                        return;
+                    };
+                    for (0..it.outer) |o| dsts.appendAssumeCapacity((it.base + o * it.stride)[0..it.run]);
+                }
+                ctx.vfs.readRun(first.pack, first.off, dsts.items) catch |e| {
+                    ctx.recordErr(e, r.start);
+                    return;
+                };
+                for (ctx.items[r.start..r.end], r.start..) |it, i| {
+                    const checked = it.checked orelse continue;
+                    var h: xxh3.Stream = .{};
+                    for (0..it.outer) |o| h.update((it.base + o * it.stride)[0..it.run]);
+                    if (h.final() != it.xxh) {
+                        ctx.recordErr(error.VfsCorrupt, i);
+                        return;
+                    }
+                    checked.* = true;
+                }
+            }
+        }
+
+        fn recordErr(ctx: *@This(), e: anyerror, b: usize) void {
+            ctx.err_mu.lockUncancelable(ctx.vfs.io);
+            defer ctx.err_mu.unlock(ctx.vfs.io);
+            if (ctx.first_err == null) {
+                ctx.first_err = e;
+                ctx.first_bad = b;
+            }
+            ctx.has_err.store(true, .release);
+        }
+    };
+
+    var ctx = Ctx{
+        .vfs = vfs,
+        .items = items,
+        .runs = runs.items,
+        .next = std.atomic.Value(usize).init(0),
+        .has_err = std.atomic.Value(bool).init(false),
+        .err_mu = .init,
+        .first_err = null,
+        .first_bad = 0,
+    };
+    var threads: [3]?std.Thread = .{ null, null, null };
+    var spawned: usize = 0;
+    for (0..n_workers - 1) |ti| {
+        threads[ti] = std.Thread.spawn(.{}, Ctx.work, .{&ctx}) catch break;
+        spawned += 1;
+    }
+    ctx.work();
+    for (threads[0..spawned]) |mt| if (mt) |t| t.join();
+    if (ctx.first_err) |e| {
+        bad.* = ctx.first_bad;
+        return e;
+    }
+}
+
+/// Destination descriptor for strided KV chunk restoration directly into pre-allocated `[d0, d1, rows_held, d3]` buffers.
+pub const StridedTarget = struct {
+    /// Target buffer base pointer (`[outer, dst_rows, inner_bytes]`).
+    base: [*]u8,
+    /// Number of rows allocated along axis 2 (`rows_held`).
+    dst_rows: usize,
+    /// Row offset `c0` where this chunk lands.
+    row_off: usize,
+    /// Exact number of rows expected from this chunk (`need`).
+    need_rows: usize,
+    /// Expected tensor dtype.
+    dtype: mlx.mlx_dtype,
+    /// Expected `[d0, d1, d3]`.
+    d0: c_int,
+    d1: c_int,
+    d3: c_int,
+};
+
+/// Queue one row-chunked tensor directly into its strided destination (`stride = dst_rows * inner_bytes`).
+/// Because VFS row blocks align to `GROUP_TOKENS = 256` and `dst_rows` is paged to 256-row steps,
+/// every block needed to cover `0..need_rows` fits inside `0..dst_rows` with zero scratch copies,
+/// and any trailing blocks strictly past `need_rows` are skipped without even reading from SSD!
+fn queueEntryStrided(items: *std.ArrayList(Item), allocator: Allocator, src: *Source, e: *const Entry, tgt: StridedTarget) !void {
+    if (e.code == 0 or e.shape.len != 4 or e.dtype != tgt.dtype) return error.ChunkShapeMismatch;
+    if (e.shape[0] != tgt.d0 or e.shape[1] != tgt.d1 or e.shape[3] != tgt.d3) return error.ChunkShapeMismatch;
+    const have: usize = @intCast(e.shape[2]);
+    if (have < tgt.need_rows) return error.VfsCorrupt;
+    const rl = try rowLayout(e);
+    if (rl.rows != have) return error.ChunkShapeMismatch;
+    const placed = src.pf.placed;
+    try items.ensureUnusedCapacity(allocator, e.blocks.items.len);
+    var prev: ?u32 = null;
+    var at: usize = 0;
+    for (e.blocks.items) |bi| {
+        const pl = placed[bi];
+        if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
+        prev = pl.group;
+        if (pl.len == 0 or pl.len % rl.run_unit != 0) return error.VfsCorrupt;
+        const n = pl.len / rl.run_unit;
+        if (n > rl.rows - at) return error.VfsCorrupt;
+        if (at < tgt.need_rows) {
+            if (tgt.row_off + at + n > tgt.dst_rows) return error.ChunkHasExtraRows;
+            items.appendAssumeCapacity(.{
+                .pack = pl.pack,
+                .off = pl.off,
+                .base = tgt.base + (tgt.row_off + at) * rl.inner_bytes,
+                .run = n * rl.inner_bytes,
+                .outer = rl.outer,
+                .stride = tgt.dst_rows * rl.inner_bytes,
+                .xxh = pl.xxh,
+                .checked = if (pl.verified) null else &src.checked[bi],
+                .src = src,
+            });
+        }
+        at += n;
+    }
+    if (at != rl.rows) return error.VfsCorrupt;
+}
+
+/// Header summary for inspecting chunk 0 without reading tensor bytes.
+pub const HeaderEntryInfo = struct {
+    key: []const u8,
+    dtype: mlx.mlx_dtype,
+    shape: []const c_int,
+    itemsize: u64,
+};
+
+pub fn inspectHeader(vfs: *Vfs, path: []const u8, aa: Allocator) ![]const HeaderEntryInfo {
+    const src = try Source.open(vfs, path);
+    defer src.close();
+    const out = try aa.alloc(HeaderEntryInfo, src.entries.len);
+    for (src.entries, out) |e, *d| {
+        var elems: u64 = 1;
+        for (e.shape) |dim| elems *= @as(u64, @intCast(@max(dim, 1)));
+        d.* = .{
+            .key = try aa.dupe(u8, e.key),
+            .dtype = e.dtype,
+            .shape = try aa.dupe(c_int, e.shape),
+            .itemsize = if (elems > 0) e.nbytes / elems else 0,
+        };
+    }
+    return out;
+}
+
 /// Tensor files read into the bytes their sinks name with no array made, every block of every file in pack order: a run
 /// of blocks that sit one after another on the volume is one read, straight into its destinations, which the sinks
 /// keep disjoint. `add` pins a file and reads its header alone; `step` then reads a bounded part, so a caller may leave
@@ -699,6 +929,45 @@ pub const Reader = struct {
         for (self.items.items[from..]) |it| self.left += it.bytes();
         self.sorted = false;
         return meta;
+    }
+
+    /// Pins `path` and queues every tensor matched by `resolve_fn` directly into its strided destination buffer.
+    pub fn addStrided(self: *Reader, path: []const u8, ctx: anytype, comptime resolve_fn: fn (@TypeOf(ctx), []const u8) ?StridedTarget) !usize {
+        std.debug.assert(self.at == 0);
+        const a = self.vfs.allocator;
+        try self.sources.ensureUnusedCapacity(a, 1);
+        const src = try Source.open(self.vfs, path);
+        errdefer src.close();
+        const from = self.items.items.len;
+        errdefer self.items.shrinkRetainingCapacity(from);
+        var matched: usize = 0;
+        for (src.entries) |*e| {
+            if (resolve_fn(ctx, e.key)) |tgt| {
+                try queueEntryStrided(&self.items, a, src, e, tgt);
+                matched += 1;
+            }
+        }
+        self.sources.appendAssumeCapacity(src);
+        for (self.items.items[from..]) |it| self.left += it.bytes();
+        self.sorted = false;
+        return matched;
+    }
+
+    /// Reads ALL queued blocks in pack order across up to 4 worker threads.
+    pub fn readAllParallel(self: *Reader) !void {
+        const items = self.items.items;
+        if (self.at >= items.len) return;
+        if (!self.sorted) {
+            std.mem.sort(Item, items, {}, Item.before);
+            self.sorted = true;
+        }
+        var bad: usize = self.at;
+        readItemsParallel(self.vfs, items[self.at..], &bad) catch |e| {
+            self.failed = items[self.at + bad].src.path;
+            return loadError(self.failed orelse "a planned read", e);
+        };
+        self.at = items.len;
+        self.left = 0;
     }
 
     /// Reads the next blocks in pack order: one whatever its size, then those that fit in `max_bytes`. False once

@@ -322,22 +322,475 @@ pub const SOURCE =
     \\}
 ;
 
+/// Maximum top_k handled by the multi-threadgroup coalesced top-k fast path (`sushi_sampler_topk_s1`/`s2`).
+pub const TOPK_FAST_MAX_K: u32 = 64;
+/// Number of stage-1 threadgroups per row (128 TGs × 128 threads = 16,384 threads/row; <= 16 elems/thread up to V=262,144).
+pub const TOPK_FAST_NG: c_int = 128;
+pub const TOPK_FAST_NT: c_int = 128;
+pub const TOPK_FAST_MAX_V: usize = @as(usize, @intCast(TOPK_FAST_NG * TOPK_FAST_NT)) * 16;
+
+/// Single-simdgroup (32-lane) exact sampled draw over a rerank shortlist `(cands[N], exact[N])` (`N <= 32`):
+/// bit-identical to scattering `(cands, exact)` into `[-inf; V]` and running `sushi_sampler_draw`, while also
+/// emitting the unscaled shortlist log-confidence `raw[picked] - logsumexp(raw)` in the same launch.
+pub const SHORTLIST_SOURCE =
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const bool have = lane < uint(N);
+    \\const float inv_t = fparams[0];
+    \\const float top_p = fparams[1];
+    \\const float lmp = fparams[2];
+    \\const uint top_k = uparams[0];
+    \\const bool do_m = uparams[1] != 0u;
+    \\const uint key0 = keys[0], key1 = keys[1];
+    \\const float raw = have ? sushi_draw_val(float(exact[lane])) : -INFINITY;
+    \\const float v = have ? sushi_draw_val(float(exact[lane]) * inv_t) : -INFINITY;
+    \\const uint id = have ? cands[lane] : 0xFFFFFFFFu;
+    \\const uint k = sushi_draw_key(v);
+    \\const float m = metal::simd_max(v);
+    \\const float ev = (have && m > -INFINITY) ? metal::precise::exp(v - m) : 0.0f;
+    \\uint rank = 0u;
+    \\float above = 0.0f;
+    \\for (uint q = 0u; q < uint(N); ++q) {
+    \\  const uint kq = metal::simd_shuffle(k, ushort(q));
+    \\  const uint iq = metal::simd_shuffle(id, ushort(q));
+    \\  const float eq = metal::simd_shuffle(ev, ushort(q));
+    \\  if (have && (kq > k || (kq == k && iq < id))) {
+    \\    rank += 1u;
+    \\    above += eq;
+    \\  }
+    \\}
+    \\const bool do_k = top_k > 0u;
+    \\const bool do_p = top_p < 1.0f;
+    \\const bool ink = have && m > -INFINITY && (!do_k || rank < top_k);
+    \\const float zs = metal::simd_sum(ink ? ev : 0.0f);
+    \\const bool keep = ink &&
+    \\  (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) &&
+    \\  (!do_m || (v - m) >= lmp) &&
+    \\  v > -INFINITY;
+    \\const float score = keep ? (v + sushi_draw_gumbel(id, key0, key1)) : -INFINITY;
+    \\const float sb = metal::simd_max(score);
+    \\const uint cand = metal::simd_min((keep && score == sb) ? id : 0xFFFFFFFFu);
+    \\const float raw_m = metal::simd_max(raw);
+    \\const float raw_e = (have && raw_m > -INFINITY) ? metal::precise::exp(raw - raw_m) : 0.0f;
+    \\const float raw_sum = metal::simd_sum(raw_e);
+    \\const float raw_picked = metal::simd_max((have && id == cand) ? raw : -INFINITY);
+    \\if (lane == 0u) {
+    \\  tok[0] = (cand == 0xFFFFFFFFu) ? 0u : cand;
+    \\  log_conf[0] = (cand != 0xFFFFFFFFu && raw_m > -INFINITY && raw_sum > 0.0f)
+    \\    ? (raw_picked - (raw_m + metal::precise::log(raw_sum))) : -INFINITY;
+    \\}
+;
+
+/// Multi-TG coalesced top-k stage 1 (`NG = 128` TGs × `128` threads per row, `V <= 262,144`, `1 <= top_k <= 64`):
+/// loads up to 16 coalesced logits per thread into registers (fusing optional `suppress_mask`), then extracts
+/// each TG's exact top-`top_k` `(key, id)` pairs in descending `(key, -id)` order.
+pub const TOPK_STAGE1_SOURCE =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const uint g = threadgroup_position_in_grid.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\constexpr uint STRIDE = 128u * 128u;
+    \\const device T* x = logits + size_t(row) * uint(V);
+    \\const float inv_t = fparams[0];
+    \\const uint top_k = uparams[0];
+    \\const bool has_mask = uparams[2] != 0u;
+    \\uint kk[16];
+    \\uint cnt = 0u;
+    \\uint best_k = 0u;
+    \\uint best_slot = 0u;
+    \\uint best_id = 0xFFFFFFFFu;
+    \\uint idx = g * 128u + tid;
+    \\#pragma clang loop unroll(full)
+    \\for (uint e = 0u; e < 16u; ++e) {
+    \\  if (idx < uint(V)) {
+    \\    const float raw = (has_mask && mask[idx]) ? -INFINITY : (float(x[idx]) * inv_t);
+    \\    const uint k = sushi_draw_key(sushi_draw_val(raw));
+    \\    kk[e] = k;
+    \\    if (cnt == 0u || k > best_k) {
+    \\      best_k = k;
+    \\      best_slot = e;
+    \\      best_id = idx;
+    \\    }
+    \\    cnt = e + 1u;
+    \\  }
+    \\  idx += STRIDE;
+    \\}
+    \\uint used = 0u;
+    \\threadgroup uint tgk[2][4];
+    \\threadgroup uint tgi[2][4];
+    \\const uint out_base = (row * 128u + g) * top_k;
+    \\for (uint r = 0u; r < top_k; ++r) {
+    \\  const uint cur_k = (best_id != 0xFFFFFFFFu) ? best_k : 0u;
+    \\  const uint sk = metal::simd_max(cur_k);
+    \\  const uint si = metal::simd_min((best_id != 0xFFFFFFFFu && cur_k == sk) ? best_id : 0xFFFFFFFFu);
+    \\  const uint buf = r & 1u;
+    \\  if (lane == 0u) { tgk[buf][sg] = sk; tgi[buf][sg] = si; }
+    \\  SD_BARRIER;
+    \\  uint wk = tgk[buf][0], wi = tgi[buf][0];
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint s = 1u; s < 4u; ++s) {
+    \\    const uint ck = tgk[buf][s], ci = tgi[buf][s];
+    \\    if (ci != 0xFFFFFFFFu && (wi == 0xFFFFFFFFu || ck > wk || (ck == wk && ci < wi))) {
+    \\      wk = ck; wi = ci;
+    \\    }
+    \\  }
+    \\  if (tid == 0u) {
+    \\    out_k[out_base + r] = wk;
+    \\    out_i[out_base + r] = wi;
+    \\  }
+    \\  if (wi != 0xFFFFFFFFu && best_id == wi) {
+    \\    used |= (1u << best_slot);
+    \\    best_id = 0xFFFFFFFFu;
+    \\    best_k = 0u;
+    \\    uint scan_idx = g * 128u + tid;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint e = 0u; e < 16u; ++e) {
+    \\      if (e < cnt && ((used & (1u << e)) == 0u)) {
+    \\        const uint k = kk[e];
+    \\        if (best_id == 0xFFFFFFFFu || k > best_k) {
+    \\          best_k = k;
+    \\          best_slot = e;
+    \\          best_id = scan_idx;
+    \\        }
+    \\      }
+    \\      scan_idx += STRIDE;
+    \\    }
+    \\  }
+    \\}
+;
+
+/// Multi-TG coalesced top-k stage 2 (1 TG of 128 threads per row): merges the 128 sorted TG streams via
+/// 1-cursor extraction (reading only ~128 + top_k L2-resident entries), then applies exact top-p nucleus,
+/// min-p, and position-keyed Gumbel-max draw in simdgroup 0.
+pub const TOPK_STAGE2_SOURCE =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const float top_p = fparams[1];
+    \\const float lmp = fparams[2];
+    \\const uint top_k = uparams[0];
+    \\const bool do_m = uparams[1] != 0u;
+    \\const uint key0 = keys[row * 2u], key1 = keys[row * 2u + 1u];
+    \\const uint base = (row * 128u + tid) * top_k;
+    \\uint ptr = 0u;
+    \\uint my_k = in_k[base];
+    \\uint my_i = in_i[base];
+    \\threadgroup uint tgk[2][4];
+    \\threadgroup uint tgi[2][4];
+    \\threadgroup uint topk_k[64];
+    \\threadgroup uint topk_i[64];
+    \\for (uint r = 0u; r < top_k; ++r) {
+    \\  const uint cur_k = (my_i != 0xFFFFFFFFu) ? my_k : 0u;
+    \\  const uint sk = metal::simd_max(cur_k);
+    \\  const uint si = metal::simd_min((my_i != 0xFFFFFFFFu && cur_k == sk) ? my_i : 0xFFFFFFFFu);
+    \\  const uint buf = r & 1u;
+    \\  if (lane == 0u) { tgk[buf][sg] = sk; tgi[buf][sg] = si; }
+    \\  SD_BARRIER;
+    \\  uint wk = tgk[buf][0], wi = tgi[buf][0];
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint s = 1u; s < 4u; ++s) {
+    \\    const uint ck = tgk[buf][s], ci = tgi[buf][s];
+    \\    if (ci != 0xFFFFFFFFu && (wi == 0xFFFFFFFFu || ck > wk || (ck == wk && ci < wi))) {
+    \\      wk = ck; wi = ci;
+    \\    }
+    \\  }
+    \\  if (tid == 0u) {
+    \\    topk_k[r] = wk;
+    \\    topk_i[r] = wi;
+    \\  }
+    \\  if (wi != 0xFFFFFFFFu && my_i == wi) {
+    \\    ptr += 1u;
+    \\    if (ptr < top_k) {
+    \\      my_k = in_k[base + ptr];
+    \\      my_i = in_i[base + ptr];
+    \\    } else {
+    \\      my_k = 0u;
+    \\      my_i = 0xFFFFFFFFu;
+    \\    }
+    \\  }
+    \\}
+    \\SD_BARRIER;
+    \\if (sg == 0u) {
+    \\  const uint k0 = topk_k[0];
+    \\  const uint i0 = topk_i[0];
+    \\  const float m = (i0 != 0xFFFFFFFFu) ? sushi_draw_unkey(k0) : -INFINITY;
+    \\  if (m <= -INFINITY) {
+    \\    if (lane == 0u) tok[row] = 0u;
+    \\    return;
+    \\  }
+    \\  const bool do_p = top_p < 1.0f;
+    \\  const float p_lim_factor = metal::max(top_p, 1.17549435e-38f);
+    \\  const bool h0 = lane < top_k && topk_i[lane] != 0xFFFFFFFFu;
+    \\  const float v0 = h0 ? sushi_draw_unkey(topk_k[lane]) : -INFINITY;
+    \\  const float e0 = (h0 && v0 > -INFINITY) ? metal::precise::exp(v0 - m) : 0.0f;
+    \\  const uint idx1 = 32u + lane;
+    \\  const bool h1 = idx1 < top_k && topk_i[idx1] != 0xFFFFFFFFu;
+    \\  const float v1 = h1 ? sushi_draw_unkey(topk_k[idx1]) : -INFINITY;
+    \\  const float e1 = (h1 && v1 > -INFINITY) ? metal::precise::exp(v1 - m) : 0.0f;
+    \\  const float sum0 = metal::simd_sum(e0);
+    \\  const float sum1 = (top_k > 32u) ? metal::simd_sum(e1) : 0.0f;
+    \\  const float zs = sum0 + sum1;
+    \\  const float above0 = metal::simd_prefix_exclusive_sum(e0);
+    \\  const float above1 = sum0 + metal::simd_prefix_exclusive_sum(e1);
+    \\  const float pz = p_lim_factor * zs;
+    \\  float best = -INFINITY;
+    \\  uint bi = 0xFFFFFFFFu;
+    \\  if (h0 && v0 > -INFINITY && (!do_p || above0 < pz) && (!do_m || (v0 - m) >= lmp)) {
+    \\    best = v0 + sushi_draw_gumbel(topk_i[lane], key0, key1);
+    \\    bi = topk_i[lane];
+    \\  }
+    \\  if (h1 && v1 > -INFINITY && (!do_p || above1 < pz) && (!do_m || (v1 - m) >= lmp)) {
+    \\    const float s1 = v1 + sushi_draw_gumbel(topk_i[idx1], key0, key1);
+    \\    const uint id1 = topk_i[idx1];
+    \\    if (bi == 0xFFFFFFFFu || s1 > best || (s1 == best && id1 < bi)) {
+    \\      best = s1;
+    \\      bi = id1;
+    \\    }
+    \\  }
+    \\  const float sb = metal::simd_max(best);
+    \\  const uint cand = metal::simd_min((bi != 0xFFFFFFFFu && best == sb) ? bi : 0xFFFFFFFFu);
+    \\  if (lane == 0u) tok[row] = (cand == 0xFFFFFFFFu) ? 0u : cand;
+    \\}
+;
+
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var shortlist_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var topk_s1_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var topk_s2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 const Key = struct { rows: c_int, vocab: c_int, dtype: mlx.mlx_dtype, own: bool, tg: u32 };
 const Entry = struct { key: Key, value: mlx.mlx_fast_metal_kernel_config };
 /// One config a (rows, vocab, dtype): a load draws at one vocab and dtype, at up to `max_rows` widths.
 var configs: [12 * max_rows]?Entry = @splat(null);
 
+const ShortlistKey = struct { n: c_int, dtype: mlx.mlx_dtype, own: bool };
+const ShortlistEntry = struct { key: ShortlistKey, value: mlx.mlx_fast_metal_kernel_config };
+var shortlist_configs: [24]?ShortlistEntry = @splat(null);
+
+const TopkS1Key = struct { rows: c_int, vocab: c_int, top_k: u32, dtype: mlx.mlx_dtype, own: bool };
+const TopkS1Entry = struct { key: TopkS1Key, value: mlx.mlx_fast_metal_kernel_config };
+var topk_s1_configs: [16 * max_rows]?TopkS1Entry = @splat(null);
+
+const TopkS2Key = struct { rows: c_int, own: bool };
+const TopkS2Entry = struct { key: TopkS2Key, value: mlx.mlx_fast_metal_kernel_config };
+var topk_s2_configs: [2 * max_rows]?TopkS2Entry = @splat(null);
+
 /// Whether the kernel serves `rows` rows of `dtype` logits.
 pub fn fits(n_rows: usize, dtype: mlx.mlx_dtype) bool {
     return n_rows >= 1 and n_rows <= max_rows and (dtype == .float32 or dtype == .bfloat16 or dtype == .float16);
 }
 
+/// Whether the multi-TG coalesced top-k fast path serves `(vocab, top_k)`.
+pub fn topkFastFits(vocab: usize, top_k: u32) bool {
+    return top_k >= 1 and top_k <= TOPK_FAST_MAX_K and vocab >= 1024 and vocab <= TOPK_FAST_MAX_V and @as(usize, top_k) < vocab;
+}
+
+pub const ShortlistOut = struct { tok: Arr, log_conf: Arr };
+
+/// Single-simdgroup sampled draw over a rerank shortlist (`cands`: `[N]` uint32, `exact`: `[N]` f16/bf16/f32, `1 <= N <= 32`).
+pub fn shortlist(cands: Arr, exact: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32, s: mlx.mlx_stream) !ShortlistOut {
+    const n: c_int = @intCast(mlx.mlx_array_size(exact));
+    const dtype = mlx.mlx_array_dtype(exact);
+    if (n < 1 or n > 32 or !(temperature > 0) or (dtype != .float32 and dtype != .bfloat16 and dtype != .float16)) return error.SamplerDrawUnsupported;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    if (shortlist_kernel == null) {
+        const ins = mlx.mlx_vector_string_new_data(&.{ "cands", "exact", "fparams", "uparams", "keys" }, 5);
+        defer _ = mlx.mlx_vector_string_free(ins);
+        const outs = mlx.mlx_vector_string_new_data(&.{ "tok", "log_conf" }, 2);
+        defer _ = mlx.mlx_vector_string_free(outs);
+        const k = mlx.mlx_fast_metal_kernel_new("sushi_shortlist_draw", ins, outs, SHORTLIST_SOURCE, HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        shortlist_kernel = k;
+    }
+    const ck = ShortlistKey{ .n = n, .dtype = dtype, .own = scope.own };
+    var cached: ?mlx.mlx_fast_metal_kernel_config = null;
+    for (shortlist_configs) |item| if (item) |entry| if (std.meta.eql(ck, entry.key)) {
+        cached = entry.value;
+        break;
+    };
+    const cfg = cached orelse mlx.mlx_fast_metal_kernel_config_new();
+    var retained = cached != null;
+    defer if (!retained) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    };
+    if (cached == null) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
+        for (&shortlist_configs) |*item| if (item.* == null) {
+            item.* = .{ .key = ck, .value = cfg };
+            retained = true;
+            break;
+        };
+    }
+    const fp = [3]f32{ 1.0 / temperature, top_p, if (min_p > 0) @log(min_p) else 0 };
+    const up = [2]u32{ top_k, @intFromBool(min_p > 0) };
+    const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
+    defer _ = mlx.mlx_array_free(fparams);
+    const uparams = try mlx.newData(&up, &[_]c_int{2}, .uint32);
+    defer _ = mlx.mlx_array_free(uparams);
+    const key_arr = try mlx.newData(&key, &[_]c_int{2}, .uint32);
+    defer _ = mlx.mlx_array_free(key_arr);
+    const ins = mlx.mlx_vector_array_new_data(&.{ cands, exact, fparams, uparams, key_arr }, 5);
+    defer _ = mlx.mlx_vector_array_free(ins);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, shortlist_kernel.?, ins, cfg, s));
+    var tok = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(tok);
+    try mlx.check(mlx.mlx_vector_array_get(&tok, outs, 0));
+    var log_conf = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(log_conf);
+    try mlx.check(mlx.mlx_vector_array_get(&log_conf, outs, 1));
+    return .{ .tok = tok, .log_conf = log_conf };
+}
+
+fn launchTopkFast(logits: Arr, suppress_mask: ?Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream) !Arr {
+    const shape = mlx.getShape(logits);
+    const dtype = mlx.mlx_array_dtype(logits);
+    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or shape[1] < 1 or !fits(keys.len, dtype) or !(temperature > 0) or !topkFastFits(@intCast(shape[1]), top_k))
+        return error.SamplerDrawUnsupported;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    if (topk_s1_kernel == null) {
+        const ins = mlx.mlx_vector_string_new_data(&.{ "logits", "mask", "fparams", "uparams" }, 4);
+        defer _ = mlx.mlx_vector_string_free(ins);
+        const outs = mlx.mlx_vector_string_new_data(&.{ "out_k", "out_i" }, 2);
+        defer _ = mlx.mlx_vector_string_free(outs);
+        const k = mlx.mlx_fast_metal_kernel_new("sushi_sampler_topk_s1", ins, outs, TOPK_STAGE1_SOURCE, HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        topk_s1_kernel = k;
+    }
+    if (topk_s2_kernel == null) {
+        const ins = mlx.mlx_vector_string_new_data(&.{ "in_k", "in_i", "fparams", "uparams", "keys" }, 5);
+        defer _ = mlx.mlx_vector_string_free(ins);
+        const outs = mlx.mlx_vector_string_new_data(&.{"tok"}, 1);
+        defer _ = mlx.mlx_vector_string_free(outs);
+        const k = mlx.mlx_fast_metal_kernel_new("sushi_sampler_topk_s2", ins, outs, TOPK_STAGE2_SOURCE, HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        topk_s2_kernel = k;
+    }
+
+    const s1_key = TopkS1Key{ .rows = shape[0], .vocab = shape[1], .top_k = top_k, .dtype = dtype, .own = scope.own };
+    var cached1: ?mlx.mlx_fast_metal_kernel_config = null;
+    for (topk_s1_configs) |item| if (item) |entry| if (std.meta.eql(s1_key, entry.key)) {
+        cached1 = entry.value;
+        break;
+    };
+    const cfg1 = cached1 orelse mlx.mlx_fast_metal_kernel_config_new();
+    var ret1 = cached1 != null;
+    defer if (!ret1) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg1);
+    };
+    if (cached1 == null) {
+        const mid_elems: c_int = shape[0] * TOPK_FAST_NG * @as(c_int, @intCast(top_k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg1, &[_]c_int{mid_elems}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg1, &[_]c_int{mid_elems}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg1, TOPK_FAST_NG * TOPK_FAST_NT, shape[0], 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg1, TOPK_FAST_NT, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg1, "V", shape[1]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg1, "T", dtype));
+        for (&topk_s1_configs) |*item| if (item.* == null) {
+            item.* = .{ .key = s1_key, .value = cfg1 };
+            ret1 = true;
+            break;
+        };
+    }
+
+    const s2_key = TopkS2Key{ .rows = shape[0], .own = scope.own };
+    var cached2: ?mlx.mlx_fast_metal_kernel_config = null;
+    for (topk_s2_configs) |item| if (item) |entry| if (std.meta.eql(s2_key, entry.key)) {
+        cached2 = entry.value;
+        break;
+    };
+    const cfg2 = cached2 orelse mlx.mlx_fast_metal_kernel_config_new();
+    var ret2 = cached2 != null;
+    defer if (!ret2) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg2);
+    };
+    if (cached2 == null) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg2, &[_]c_int{shape[0]}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg2, TOPK_FAST_NT, shape[0], 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg2, TOPK_FAST_NT, 1, 1));
+        for (&topk_s2_configs) |*item| if (item.* == null) {
+            item.* = .{ .key = s2_key, .value = cfg2 };
+            ret2 = true;
+            break;
+        };
+    }
+
+    const fp = [3]f32{ 1.0 / temperature, top_p, if (min_p > 0) @log(min_p) else 0 };
+    const up = [3]u32{ top_k, @intFromBool(min_p > 0), @intFromBool(suppress_mask != null) };
+    const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
+    defer _ = mlx.mlx_array_free(fparams);
+    const uparams = try mlx.newData(&up, &[_]c_int{3}, .uint32);
+    defer _ = mlx.mlx_array_free(uparams);
+    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ shape[0], 2 }, .uint32);
+    defer _ = mlx.mlx_array_free(key_arr);
+    var dummy_mask: Arr = .{ .ctx = null };
+    defer if (dummy_mask.ctx != null) {
+        _ = mlx.mlx_array_free(dummy_mask);
+    };
+    const mask_arr = suppress_mask orelse blk: {
+        const d = [1]bool{false};
+        dummy_mask = try mlx.newData(&d, &[_]c_int{1}, .bool_);
+        break :blk dummy_mask;
+    };
+
+    const ins1 = mlx.mlx_vector_array_new_data(&.{ logits, mask_arr, fparams, uparams }, 4);
+    defer _ = mlx.mlx_vector_array_free(ins1);
+    var outs1 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs1);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs1, topk_s1_kernel.?, ins1, cfg1, s));
+    var mid_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mid_k);
+    try mlx.check(mlx.mlx_vector_array_get(&mid_k, outs1, 0));
+    var mid_i = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mid_i);
+    try mlx.check(mlx.mlx_vector_array_get(&mid_i, outs1, 1));
+
+    const ins2 = mlx.mlx_vector_array_new_data(&.{ mid_k, mid_i, fparams, uparams, key_arr }, 5);
+    defer _ = mlx.mlx_vector_array_free(ins2);
+    var outs2 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs2);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs2, topk_s2_kernel.?, ins2, cfg2, s));
+    var tok = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(tok);
+    try mlx.check(mlx.mlx_vector_array_get(&tok, outs2, 0));
+    return tok;
+}
+
 /// The draws of `logits` (`[rows, vocab]`, already masked and penalized: an id at -inf is never drawn), one per row
 /// under `keys[row]`, as a uint32 `[rows]` not yet evaluated.
 pub fn rows(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream) !Arr {
-    const both = try routed(logits, temperature, top_p, top_k, min_p, keys, s);
+    return rowsMasked(logits, null, temperature, top_p, top_k, min_p, keys, s);
+}
+
+/// Like `rows`, with an optional `[vocab]` bool `suppress_mask` fused into the multi-TG top-k fast path
+/// (avoiding a separate `mlx_where` dispatch when `topkFastFits` holds).
+pub fn rowsMasked(logits: Arr, suppress_mask: ?Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream) !Arr {
+    const shape = mlx.getShape(logits);
+    if (shape.len == 2 and shape[1] > 0 and topkFastFits(@intCast(shape[1]), top_k) and fits(keys.len, mlx.mlx_array_dtype(logits)) and temperature > 0) {
+        return launchTopkFast(logits, suppress_mask, temperature, top_p, top_k, min_p, keys, s);
+    }
+    var masked: Arr = .{ .ctx = null };
+    defer if (masked.ctx != null) {
+        _ = mlx.mlx_array_free(masked);
+    };
+    const src = if (suppress_mask) |mask| blk: {
+        const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+        defer _ = mlx.mlx_array_free(neg_inf);
+        masked = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_where(&masked, mask, neg_inf, logits, s));
+        break :blk masked;
+    } else logits;
+    const both = try routed(src, temperature, top_p, top_k, min_p, keys, s);
     _ = mlx.mlx_array_free(both.route);
     return both.tok;
 }
@@ -1387,4 +1840,142 @@ test "metal_keys: floatKey canonicalizes signed zero and respects NanPolicy" {
     try testing.expect(metal_keys.floatKey(-std.math.inf(f32), .nan_high) < metal_keys.floatKey(@as(f32, -1.0), .nan_high));
     try testing.expect(metal_keys.floatKey(@as(f32, -1.0), .nan_high) < metal_keys.floatKey(@as(f32, -0.0), .nan_high));
     try testing.expect(metal_keys.floatKey(@as(f32, 0.0), .nan_high) < metal_keys.floatKey(@as(f32, 1.0), .nan_high));
+}
+
+test "sampler draw: sushi_shortlist_draw matches hostDraw on scattered vocab across top_k, top_p, min_p, ties, and emits accurate log_conf" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const vocab: usize = 4096;
+    const n: usize = 32;
+    const dense = try a.alloc(f32, vocab);
+    defer a.free(dense);
+    const order = try a.alloc(u32, vocab);
+    defer a.free(order);
+
+    var prng = std.Random.DefaultPrng.init(0x5107157);
+    const rnd = prng.random();
+    var cands_raw: [n]u32 = undefined;
+    var exact_raw: [n]f32 = undefined;
+    for (0..n) |i| cands_raw[i] = @intCast((i * 113 + 7) % vocab);
+
+    for ([_]usize{ 0, 1, 2 }) |pat| {
+        @memset(dense, -std.math.inf(f32));
+        for (0..n) |i| {
+            exact_raw[i] = switch (pat) {
+                0 => (rnd.float(f32) - 0.5) * 6.0,
+                1 => @as(f32, @floatFromInt(@as(i32, @intCast(i / 4)) - 3)), // 4-way ties
+                else => -std.math.inf(f32),
+            };
+            dense[cands_raw[i]] = exact_raw[i];
+        }
+        const cands_arr = try mlx.newData(&cands_raw, &[_]c_int{n}, .uint32);
+        defer _ = mlx.mlx_array_free(cands_arr);
+        const exact_arr = try mlx.newData(&exact_raw, &[_]c_int{n}, .float32);
+        defer _ = mlx.mlx_array_free(exact_arr);
+
+        for ([_]u32{ 0, 1, 5, 20, 32 }) |top_k| for ([_]f32{ 1.0, 0.95, 0.5, 0.0 }) |top_p| for ([_]f32{ 0.0, 0.05 }) |min_p| {
+            const key: [2]u32 = .{ @intCast(0xA100 + pat * 17 + top_k), @bitCast(top_p) };
+            const res = try shortlist(cands_arr, exact_arr, 1.0, top_p, top_k, min_p, key, s);
+            defer _ = mlx.mlx_array_free(res.tok);
+            defer _ = mlx.mlx_array_free(res.log_conf);
+            try mlx.check(mlx.mlx_array_eval(res.tok));
+            try mlx.check(mlx.mlx_array_eval(res.log_conf));
+            const got = mlx.mlx_array_data_uint32(res.tok).?[0];
+            const got_lc = mlx.mlx_array_data_float32(res.log_conf).?[0];
+            const want = hostDraw(dense, order, 1.0, top_p, top_k, min_p, key);
+            if (want.nucleus_margin >= 1e-5 and want.gap >= 1e-4) {
+                try testing.expectEqual(want.id, got);
+            }
+            if (pat != 2) {
+                var mx: f64 = -std.math.inf(f64);
+                var picked_v: f64 = -std.math.inf(f64);
+                for (exact_raw, cands_raw) |v, cid| {
+                    mx = @max(mx, @as(f64, v));
+                    if (cid == got) picked_v = v;
+                }
+                var sum: f64 = 0;
+                for (exact_raw) |v| sum += @exp(@as(f64, v) - mx);
+                const want_lc: f32 = @floatCast(picked_v - (mx + @log(sum)));
+                try testing.expectApproxEqAbs(want_lc, got_lc, 1e-4);
+            } else {
+                try testing.expectEqual(@as(u32, 0), got);
+            }
+        };
+    }
+}
+
+test "sampler draw: multi-TG top-k fast path matches hostDraw at Qwen4 vocab (248320) with and without suppress_mask" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const vocab: usize = 248320;
+    const n_rows: usize = 4;
+    const flat = try a.alloc(f32, n_rows * vocab);
+    defer a.free(flat);
+    const masked_flat = try a.alloc(f32, n_rows * vocab);
+    defer a.free(masked_flat);
+    const mask_raw = try a.alloc(bool, vocab);
+    defer a.free(mask_raw);
+    const order = try a.alloc(u32, vocab);
+    defer a.free(order);
+
+    var prng = std.Random.DefaultPrng.init(0x248320);
+    const rnd = prng.random();
+    for (mask_raw, 0..) |*m, i| m.* = (i >= 248077) or (i % 1009 == 0);
+    for (0..n_rows) |r| {
+        const row = flat[r * vocab ..][0..vocab];
+        for (row, 0..) |*x, i| {
+            // Sharp realistic distribution + a few forced ties + masked peaks
+            var v: f32 = (rnd.float(f32) - 0.5) * 8.0;
+            if (i == 248100 or i == 1009) v = 25.0; // suppressed peaks!
+            if (i >= 500 and i < 506) v = 12.0; // exact 6-way tie
+            x.* = v;
+        }
+        // Round through bf16 so host reference sees exact bf16 inputs
+        for (row, masked_flat[r * vocab ..][0..vocab], mask_raw) |*x, *mx, is_m| {
+            const bits: u32 = @bitCast(x.*);
+            const bf: f32 = @bitCast(bits & 0xFFFF_0000);
+            x.* = bf;
+            mx.* = if (is_m) -std.math.inf(f32) else bf;
+        }
+    }
+
+    const logits_f32 = try mlx.newData(flat.ptr, &[_]c_int{ n_rows, vocab }, .float32);
+    defer _ = mlx.mlx_array_free(logits_f32);
+    var logits_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits_bf16);
+    try mlx.check(mlx.mlx_astype(&logits_bf16, logits_f32, .bfloat16, s));
+    const mask_arr = try mlx.newData(mask_raw.ptr, &[_]c_int{vocab}, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+
+    var keys: [n_rows][2]u32 = undefined;
+    for (&keys, 0..) |*k, r| k.* = .{ @intCast(0xBEEF + r * 31), @intCast(0xCAFE + r) };
+
+    for ([_]u32{ 1, 20, 40, 64 }) |top_k| for ([_]f32{ 0.95, 1.0 }) |top_p| for ([_]bool{ false, true }) |use_mask| {
+        const drawn = try rowsMasked(logits_bf16, if (use_mask) mask_arr else null, 1.0, top_p, top_k, 0.0, &keys, s);
+        defer _ = mlx.mlx_array_free(drawn);
+        try mlx.check(mlx.mlx_array_eval(drawn));
+        const got = mlx.mlx_array_data_uint32(drawn).?[0..n_rows];
+        const ref_buf = if (use_mask) masked_flat else flat;
+        for (got, 0..) |g, r| {
+            const want = hostDraw(ref_buf[r * vocab ..][0..vocab], order, 1.0, top_p, top_k, 0.0, keys[r]);
+            if (want.nucleus_margin >= 1e-5 and want.gap >= 1e-4) {
+                try testing.expectEqual(want.id, g);
+            }
+            if (use_mask) try testing.expect(!mask_raw[g]);
+        }
+    };
 }
